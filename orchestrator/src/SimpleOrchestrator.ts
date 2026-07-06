@@ -51,6 +51,7 @@ import {
   CacheManager,
   StripeService,
   TOP_UP_PACKS,
+  PLANS,
   getFleetSeatLimit,
   OpenMeteoWeatherService,
   summariseModelDisagreement,
@@ -309,12 +310,15 @@ export class SimpleOrchestrator {
     const planningId = uuidv4();
     const startTime = Date.now();
 
-    // Broadcast planning start
-    this.broadcastUpdate({
-      type: "planning_started",
-      planningId,
-      request,
-    });
+    // Broadcast planning start — scoped to the requesting user's sockets only.
+    // Do NOT include the full request (it carries userId + coordinates).
+    this.broadcastUpdate(
+      {
+        type: "planning_started",
+        planningId,
+      },
+      request?.userId,
+    );
 
     logger.info(
       { planningId, request },
@@ -446,6 +450,7 @@ export class SimpleOrchestrator {
           route: routeWaypoints,
           departure_time: request.departure.time || new Date().toISOString(),
           vessel_draft: request.vessel?.draft || 6,
+          crew_experience: request.vessel?.crewExperience,
         }),
         new Promise((_, reject) =>
           setTimeout(
@@ -653,24 +658,48 @@ export class SimpleOrchestrator {
               .catch(() => null),
           ),
         ).then((results) => {
-          // Merge and deduplicate harbors from all three search points
+          // Merge and deduplicate harbors from all three search points.
+          // PortAgent.findEmergencyHarbors returns text-JSON with a
+          // `recommendations` array (NOT a `type:'data'` element with
+          // `harbors`), so parse each result's text content and collect
+          // `recommendations`. Then re-emit as text-JSON so the downstream
+          // extractEmergencyHarbors (which reads `recommendations`) works.
           const seen = new Set<string>();
-          const harbors: any[] = [];
+          const recommendations: any[] = [];
           for (const result of results) {
             if (!result) continue;
-            const content =
-              result?.content?.find((c: any) => c.type === "data")?.data
-                ?.harbors || [];
-            for (const h of content) {
+            let parsed: any = null;
+            const textContent = result?.content?.find(
+              (c: any) => c.type === "text",
+            );
+            if (textContent?.text) {
+              try {
+                parsed = JSON.parse(textContent.text);
+              } catch {
+                parsed = null;
+              }
+            }
+            const recs = parsed?.recommendations || [];
+            for (const h of recs) {
               const key = h.id || h.name;
               if (key && !seen.has(key)) {
                 seen.add(key);
-                harbors.push(h);
+                recommendations.push(h);
               }
             }
           }
-          // Return in same MCP content format as a single call
-          return { content: [{ type: "data", data: { harbors } }] };
+          // Return in the same text-JSON MCP format as a single PortAgent call
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  harborsFound: recommendations.length,
+                  recommendations,
+                }),
+              },
+            ],
+          };
         }),
         new Promise((_, reject) =>
           setTimeout(
@@ -720,10 +749,21 @@ export class SimpleOrchestrator {
         "All agents completed in parallel execution (including safety)",
       );
 
+      // Unwrap the route agent's MCP envelope { content:[{type:'data',data:Route}] }
+      // into the flat Route object the rest of planPassage expects. The route-
+      // failure fallback already returns a flat object, so `?? route` keeps that
+      // path working. Without this, totalDistance/estimatedDuration/waypoints are
+      // all undefined on every SUCCESSFUL route calc — silently breaking the
+      // two-pass safety check, the 30% reserve enforcement, the 20% weather
+      // buffer, and summary distance/ETA.
+      const routeData: any =
+        (route as any)?.content?.find((c: any) => c.type === "data")?.data ??
+        route;
+
       // Two-pass safety: if route agent produced intermediate waypoints, re-run safety
       // with the full waypoint list (initial safety check only had departure + destination)
       let finalSafetyRoute = safetyRoute;
-      const routeWaypointsFull: any[] = (route as any)?.waypoints;
+      const routeWaypointsFull: any[] = routeData?.waypoints;
       if (Array.isArray(routeWaypointsFull) && routeWaypointsFull.length > 2) {
         logger.info(
           { waypointCount: routeWaypointsFull.length, planningId },
@@ -736,6 +776,7 @@ export class SimpleOrchestrator {
               departure_time:
                 request.departure.time || new Date().toISOString(),
               vessel_draft: request.vessel?.draft || 6,
+              crew_experience: request.vessel?.crewExperience,
             }),
             new Promise((_, reject) =>
               setTimeout(
@@ -759,6 +800,42 @@ export class SimpleOrchestrator {
 
       // Extract safety warnings from safety route check
       const safetyWarnings = this.extractSafetyWarnings(finalSafetyRoute);
+
+      // Parse the SafetyAgent MCP envelope ONCE into the structured analysis
+      // object. checkRouteSafety returns { content:[{type:'text',text:JSON}] };
+      // the failure fallback returns a flat object. Both are normalised here so
+      // hasCriticalHazards, buildRiskInput, and mapPlanToAnalyzeResponse read
+      // real hazards/warnings instead of an always-empty wrapper.
+      const routeAnalysis = this.parseSafetyAnalysis(finalSafetyRoute);
+
+      // Re-issue the safety brief with the REAL route distance/duration. The
+      // parallel call used placeholder route_distance:0 / "0h" because the
+      // route hadn't resolved yet, so offshore-passage recommendations were
+      // always computed for a zero-length passage. Fast in-process call.
+      let safetyBriefFinal = safetyBrief;
+      try {
+        const briefDistance = numOr(routeData?.totalDistance, 0);
+        const briefDuration = numOr(routeData?.estimatedDuration, 0);
+        if (briefDistance > 0) {
+          safetyBriefFinal = await this.agents["safety"].callTool(
+            "generate_safety_brief",
+            {
+              departure_port: request.departure.name || "Unknown",
+              destination_port: request.destination.name || "Unknown",
+              route_distance: briefDistance,
+              estimated_duration: `${briefDuration.toFixed(1)}h`,
+              crew_size: request.crew?.size || 2,
+              vessel_type: request.vessel?.type || "sailboat",
+              crew_experience: request.vessel?.crewExperience,
+            },
+          );
+        }
+      } catch (err) {
+        logger.warn(
+          { err, planningId },
+          "Safety brief re-issue with route distance failed — using initial brief",
+        );
+      }
 
       // Step 2: Validate weather data freshness (SAFETY CRITICAL - reject stale data)
       const freshnessWarnings: string[] = [];
@@ -804,7 +881,7 @@ export class SimpleOrchestrator {
       // Step 6: Adjust route ETA for tidal currents (SAFETY CRITICAL)
       const vesselSpeed = request.vessel?.cruiseSpeed || 5;
       const currentAdjustment = this.adjustRouteForCurrents(
-        route,
+        routeData,
         tidalDeparture,
         tidalArrival,
         vesselSpeed,
@@ -876,16 +953,23 @@ export class SimpleOrchestrator {
           if (weatherRoute && usedPolarMeta) {
             (weatherRoute as any).usedPolar = usedPolarMeta;
           }
-          logger.info(
-            {
-              planningId,
-              directDistance: weatherRoute.comparison.directRouteDistance,
-              routeDistance: weatherRoute.totalDistance,
-              timeSaved: weatherRoute.comparison.timeSaved,
-              usedPolar: usedPolarMeta,
-            },
-            "Weather routing calculated",
-          );
+          if (weatherRoute) {
+            logger.info(
+              {
+                planningId,
+                directDistance: weatherRoute.comparison.directRouteDistance,
+                routeDistance: weatherRoute.totalDistance,
+                timeSaved: weatherRoute.comparison.timeSaved,
+                usedPolar: usedPolarMeta,
+              },
+              "Weather routing calculated",
+            );
+          } else {
+            logger.info(
+              { planningId },
+              "Weather routing did not converge - using direct route with weather-delay buffer",
+            );
+          }
         }
       } catch (error) {
         logger.warn(
@@ -904,8 +988,8 @@ export class SimpleOrchestrator {
       const reserveWarnings: string[] = [];
       const vessel = request.vessel;
       if (vessel) {
-        const routeDistanceNm: number = (route as any)?.totalDistance || 0;
-        const durationHours: number = (route as any)?.estimatedDuration || 0;
+        const routeDistanceNm: number = routeData?.totalDistance || 0;
+        const durationHours: number = routeData?.estimatedDuration || 0;
 
         if (
           vessel.fuelCapacity &&
@@ -941,14 +1025,24 @@ export class SimpleOrchestrator {
         }
       }
 
-      // Apply 20% weather delay buffer to ALL routes (CLAUDE.md non-negotiable margin)
-      // Weather routing (isochrone) already accounts for conditions internally.
-      // For direct route we explicitly apply the buffer here.
+      // Apply 20% weather delay buffer to ALL routes (CLAUDE.md non-negotiable margin).
+      // The 20% buffer MUST reach the headline summary ETA in every case. The
+      // tidal-adjusted duration derives from the DIRECT route only, so the
+      // isochrone service's internal buffer never reaches summary.estimatedDuration
+      // on its own. Take the worst-case (Math.max) of the explicitly-buffered
+      // direct duration and the weather-routing adjusted duration so the buffer
+      // is never silently dropped when a weather route exists.
       const usingWeatherRoute = !!weatherRoute;
       const tidalAdjustedDuration = currentAdjustment.adjustedDuration;
-      const bufferedDuration = usingWeatherRoute
-        ? tidalAdjustedDuration // weather routing service handles buffer internally
-        : Math.ceil(tidalAdjustedDuration * WEATHER_DELAY_FACTOR * 10) / 10;
+      const directBufferedDuration =
+        Math.ceil(tidalAdjustedDuration * WEATHER_DELAY_FACTOR * 10) / 10;
+      const weatherRouteBufferedDuration = usingWeatherRoute
+        ? numOr((weatherRoute as any).adjustedDuration, 0)
+        : 0;
+      const bufferedDuration = Math.max(
+        directBufferedDuration,
+        weatherRouteBufferedDuration,
+      );
 
       const watchSchedule = this.generateWatchSchedule(
         crewSize,
@@ -971,7 +1065,7 @@ export class SimpleOrchestrator {
           lon: request.destination.longitude,
           label: request.destination.name || "destination",
         },
-        ...((route as any)?.waypoints || [])
+        ...((routeData as any)?.waypoints || [])
           .map((wp: any) => ({
             lat: wp.latitude ?? wp.lat,
             lon: wp.longitude ?? wp.lon,
@@ -999,11 +1093,17 @@ export class SimpleOrchestrator {
       // Coverage ranks below safety findings because a route with an active hazard
       // is more urgent than one merely outside our preferred data region.
       const hasCriticalHazards =
-        (finalSafetyRoute as any)?.hazards?.some(
-          (h: any) => h.severity === "critical" || h.severity === "severe",
+        (routeAnalysis?.hazards ?? []).some(
+          (h: any) =>
+            h?.severity === "critical" ||
+            h?.severity === "severe" ||
+            h?.severity === "high",
         ) ||
-        (finalSafetyRoute as any)?.warnings?.some(
-          (w: any) => w.severity === "critical",
+        (routeAnalysis?.warnings ?? []).some(
+          (w: any) =>
+            w &&
+            typeof w === "object" &&
+            (w.severity === "critical" || w.severity === "urgent"),
         );
       const planStatus: PlanStatus = safetySystemFailed
         ? PLAN_STATUS.SAFETY_UNVERIFIED
@@ -1032,7 +1132,7 @@ export class SimpleOrchestrator {
         timestamp: new Date().toISOString(),
         status: planStatus,
         request,
-        route,
+        route: routeData,
         weather: {
           departure: weatherDeparture,
           arrival: weatherArrival,
@@ -1071,8 +1171,8 @@ export class SimpleOrchestrator {
         },
         // CRITICAL: Safety data for mariner awareness
         safety: {
-          routeAnalysis: finalSafetyRoute,
-          brief: safetyBrief,
+          routeAnalysis,
+          brief: safetyBriefFinal,
           warnings: safetyWarnings,
           systemFailure: safetySystemFailed,
           disclaimer: safetyDisclaimer,
@@ -1080,11 +1180,11 @@ export class SimpleOrchestrator {
         // Honest scoping: surfaced when route exits validated coverage regions
         coverageDisclaimer,
         summary: {
-          totalDistance: route.totalDistance,
+          totalDistance: routeData.totalDistance,
           estimatedDuration: bufferedDuration,
-          baseDuration: route.estimatedDuration,
+          baseDuration: routeData.estimatedDuration,
           durationNote: usingWeatherRoute
-            ? "Duration accounts for forecast wind/current conditions"
+            ? "Duration accounts for forecast wind/current conditions and includes a 20% weather delay buffer"
             : "Duration includes 20% weather delay buffer",
           departureTime: request.departure.time,
           estimatedArrival: new Date(
@@ -1108,7 +1208,7 @@ export class SimpleOrchestrator {
           ],
           recommendations: this.generateRecommendations(
             [weatherDeparture, weatherArrival],
-            route,
+            routeData,
           ),
         },
         performance: {
@@ -1214,7 +1314,7 @@ export class SimpleOrchestrator {
 
       // Step 1: Audit logging - log the final safety decision for incident investigation
       try {
-        const routeWaypointsForAudit = (route.waypoints || []).map(
+        const routeWaypointsForAudit = (routeData.waypoints || []).map(
           (wp: any) => ({
             latitude: wp.latitude || wp.lat,
             longitude: wp.longitude || wp.lon,
@@ -1292,21 +1392,27 @@ export class SimpleOrchestrator {
         );
       }
 
-      // Broadcast completion
-      this.broadcastUpdate({
-        type: "planning_completed",
-        planningId,
-        plan: passagePlan,
-      });
+      // Broadcast completion — scoped to the requesting user's sockets only.
+      this.broadcastUpdate(
+        {
+          type: "planning_completed",
+          planningId,
+          plan: passagePlan,
+        },
+        request?.userId,
+      );
 
       return passagePlan;
     } catch (error: any) {
       logger.error({ error, planningId }, "Planning error");
-      this.broadcastUpdate({
-        type: "planning_error",
-        planningId,
-        error: error.message,
-      });
+      this.broadcastUpdate(
+        {
+          type: "planning_error",
+          planningId,
+          error: error.message,
+        },
+        request?.userId,
+      );
       throw error;
     }
   }
@@ -1610,13 +1716,18 @@ export class SimpleOrchestrator {
       }
 
       try {
-        // SAFETY: Use Math.max (worst-case) for all safety-critical metrics
+        // SAFETY: Use Math.max (worst-case) for all safety-critical metrics.
+        // The weather agent returns an MCP envelope whose `data` payload is a
+        // MarineWeatherForecast. Numeric wind is in `windData[]` (knots) and
+        // numeric waves in `waveHeight[]` (metres) — NOT periods[].windSpeed
+        // which is a human-readable STRING like "10 to 15 mph". Unwrap and read
+        // the numeric arrays so gale/rough-seas thresholds can actually fire.
+        const metrics = validWeather.map((w: any) =>
+          this.extractWeatherMetrics(w),
+        );
         const maxWindSpeed = Math.max(
-          ...validWeather.flatMap((w: any) => {
-            if (Array.isArray(w))
-              return w.map((f: any) => f.windSpeed || f.windGust || 0);
-            return [w.windSpeed || w.windGust || 0];
-          }),
+          0,
+          ...metrics.map((m) => Math.max(m.maxWindKt, m.maxGustKt)),
         );
 
         if (maxWindSpeed > 33) {
@@ -1633,15 +1744,7 @@ export class SimpleOrchestrator {
           );
         }
 
-        const maxWaveHeight = Math.max(
-          ...validWeather.flatMap((w: any) => {
-            if (Array.isArray(w))
-              return w.map(
-                (f: any) => f.waveHeight || f.significantWaveHeight || 0,
-              );
-            return [w.waveHeight || w.significantWaveHeight || 0];
-          }),
-        );
+        const maxWaveHeight = Math.max(0, ...metrics.map((m) => m.maxWaveM));
 
         if (maxWaveHeight > 4) {
           warnings.push(
@@ -1840,11 +1943,17 @@ export class SimpleOrchestrator {
       const arrivalCurr = extractCurrents(tidalArrival);
 
       if (departureCurr.length === 0 && arrivalCurr.length === 0) {
+        // HONESTY: the production tidal agent does not currently emit velocity
+        // current predictions, so no current adjustment is applied to this ETA.
+        // Do not imply an adjustment happened — direct the mariner to verify
+        // local tidal current tables themselves.
         return {
           adjustedDuration,
           currentEffect:
-            "No tidal current data available - ETA based on vessel speed only",
-          currentWarnings: [],
+            "Tidal currents are NOT modelled in this ETA — verify NOAA tidal current predictions for your route before departure",
+          currentWarnings: [
+            "⚠️ Tidal current effects are not modelled in the estimated duration. A strong adverse current can add hours to your passage — check official tidal current tables.",
+          ],
         };
       }
 
@@ -1903,6 +2012,94 @@ export class SimpleOrchestrator {
         currentWarnings: [],
       };
     }
+  }
+
+  /**
+   * Unwrap an agent's MCP envelope { content:[{type:'data',data}] } into its
+   * flat data payload. Returns the response unchanged if it isn't wrapped
+   * (e.g. an orchestrator fallback object).
+   */
+  private unwrapAgentData(response: any): any {
+    if (!response) return response;
+    if (response.content && Array.isArray(response.content)) {
+      const dataContent = response.content.find(
+        (c: any) => c.type === "data",
+      );
+      if (dataContent?.data !== undefined) return dataContent.data;
+    }
+    return response;
+  }
+
+  /**
+   * Parse the SafetyAgent MCP envelope into the structured safety analysis
+   * object { warnings, hazards, recommendations, ... }. checkRouteSafety
+   * serialises the analysis into a text-content element; the orchestrator's
+   * own failure-fallback is already a flat object and is returned as-is.
+   */
+  private parseSafetyAnalysis(safetyRoute: any): any {
+    if (!safetyRoute) return null;
+    if (safetyRoute.content && Array.isArray(safetyRoute.content)) {
+      const textContent = safetyRoute.content.find(
+        (c: any) => c.type === "text",
+      );
+      if (textContent?.text) {
+        try {
+          return JSON.parse(textContent.text);
+        } catch {
+          /* fall through */
+        }
+      }
+      const dataContent = safetyRoute.content.find(
+        (c: any) => c.type === "data",
+      );
+      if (dataContent?.data) return dataContent.data;
+    }
+    return safetyRoute;
+  }
+
+  /**
+   * Extract worst-case numeric weather metrics from a weather agent MCP
+   * response. The forecast's numeric wind lives in `windData[]` (knots) and
+   * numeric waves in `waveHeight[]` (metres); `periods[].windSpeed` is a
+   * human-readable string and must NOT be parsed for safety thresholds.
+   */
+  private extractWeatherMetrics(weatherResponse: any): {
+    maxWindKt: number;
+    maxGustKt: number;
+    maxWaveM: number;
+    minVisNm: number;
+    issuedAt?: string;
+  } {
+    const forecast = this.unwrapAgentData(weatherResponse);
+    if (!forecast || typeof forecast !== "object") {
+      return { maxWindKt: 0, maxGustKt: 0, maxWaveM: 0, minVisNm: Infinity };
+    }
+    const windData = Array.isArray(forecast.windData) ? forecast.windData : [];
+    const waveData = Array.isArray(forecast.waveHeight)
+      ? forecast.waveHeight
+      : [];
+    const visData = Array.isArray(forecast.visibility)
+      ? forecast.visibility
+      : [];
+    const maxWindKt = Math.max(
+      0,
+      ...windData.map((w: any) => numOr(w.speed, 0)),
+    );
+    const maxGustKt = Math.max(
+      0,
+      ...windData.map((w: any) => numOr(w.gusts, 0)),
+    );
+    const maxWaveM = Math.max(
+      0,
+      ...waveData.map((w: any) => numOr(w.height, 0)),
+    );
+    const minVisNm = visData.length
+      ? Math.min(...visData.map((v: any) => numOr(v.distance, Infinity)))
+      : Infinity;
+    const issuedAt = forecast.issuedAt
+      ? new Date(forecast.issuedAt).toISOString()
+      : undefined;
+    return { maxWindKt, maxGustKt, maxWaveM, minVisNm, issuedAt };
   }
 
   /**
@@ -2175,33 +2372,39 @@ export class SimpleOrchestrator {
     const vesselReq = (request?.vessel ?? {}) as Record<string, any>;
     const crewReq = (request?.vessel ?? request ?? {}) as Record<string, any>;
     const summary = (plan?.summary ?? {}) as Record<string, any>;
-    const weatherDep = (plan?.weather?.departure ?? {}) as Record<string, any>;
-    const weatherArr = (plan?.weather?.destination ?? {}) as Record<
-      string,
-      any
-    >;
-    const tidalDep = (plan?.tidal?.departure ?? {}) as Record<string, any>;
 
+    // Unwrap the weather agent MCP envelopes for BOTH departure and arrival
+    // (plan key is `weather.arrival`, not `weather.destination`) so worst-case
+    // wind/wave/visibility are read from the numeric windData/waveHeight arrays.
+    const depMetrics = this.extractWeatherMetrics(plan?.weather?.departure);
+    const arrMetrics = this.extractWeatherMetrics(plan?.weather?.arrival);
+    const weatherAvailable = !!depMetrics.issuedAt || !!arrMetrics.issuedAt;
+
+    // Tidal presence — plan key is `tides`, not `tidal`. Depth availability is
+    // gated on actually receiving tidal predictions, never on a truthy `{}`.
+    const tidalDepData = this.unwrapAgentData(plan?.tides?.departure);
+    const tidalArrData = this.unwrapAgentData(plan?.tides?.arrival);
+    const hasTidalData = (t: any): boolean =>
+      !!t &&
+      typeof t === "object" &&
+      (Array.isArray(t.predictions)
+        ? t.predictions.length > 0
+        : !!t.station || !!t.currentHeight);
+    const tidalAvailable = hasTidalData(tidalDepData) || hasTidalData(tidalArrData);
+
+    const M_TO_FT = 3.28084;
     // Worst-case across departure + arrival per safety doctrine.
-    const maxWind = Math.max(
-      numOr(weatherDep.windSpeed, 0),
-      numOr(weatherDep.windDescription, 0),
-      numOr(weatherArr.windSpeed, 0),
-      numOr(weatherArr.windDescription, 0),
-    );
+    const maxWind = Math.max(depMetrics.maxWindKt, arrMetrics.maxWindKt);
     const maxGust = Math.max(
-      numOr(weatherDep.windGust, 0),
-      numOr(weatherArr.windGust, 0),
+      depMetrics.maxGustKt,
+      arrMetrics.maxGustKt,
       maxWind * 1.3, // estimated if unavailable
     );
     const maxWave = Math.max(
-      numOr(weatherDep.waveHeight, 0),
-      numOr(weatherArr.waveHeight, 0),
+      depMetrics.maxWaveM * M_TO_FT,
+      arrMetrics.maxWaveM * M_TO_FT,
     );
-    const minVis = Math.min(
-      numOr(weatherDep.visibility, 99),
-      numOr(weatherArr.visibility, 99),
-    );
+    const minVis = Math.min(depMetrics.minVisNm, arrMetrics.minVisNm);
 
     const duration =
       numOr(summary.estimatedDuration, 0) ||
@@ -2255,12 +2458,13 @@ export class SimpleOrchestrator {
           Number.isFinite(maxWave) && maxWave > 0 ? maxWave : undefined,
         minVisibilityNm:
           Number.isFinite(minVis) && minVis < 99 ? minVis : undefined,
-        issuedAt: weatherDep.issuedAt,
-        available: !!weatherDep.issuedAt || !!weatherArr.issuedAt,
+        issuedAt: depMetrics.issuedAt ?? arrMetrics.issuedAt,
+        available: weatherAvailable,
       },
       depth: {
-        minClearanceFt: numOr(tidalDep.clearanceFt, NaN) || undefined,
-        available: !!tidalDep,
+        minClearanceFt:
+          numOr(tidalDepData?.clearanceFt, NaN) || undefined,
+        available: tidalAvailable,
       },
       hazards: {
         activePiracyOnRoute: piracyOnRoute,
@@ -2661,7 +2865,7 @@ export class SimpleOrchestrator {
       const keyHash = this.apiKeyService.hashForStorage(apiKeyHeader);
       try {
         const result = await this.postgres.query(
-          `SELECT user_id, id AS key_id, rate_limit_per_day
+          `SELECT user_id, id AS key_id, rate_limit_per_day, scopes
              FROM api_keys
              WHERE key_hash = $1
                AND revoked_at IS NULL
@@ -2670,6 +2874,23 @@ export class SimpleOrchestrator {
         );
         const row = result.rows[0];
         if (row) {
+          // Enforce key scope: a read-only key may not perform mutations.
+          // Reject POST/PUT/PATCH/DELETE unless the key carries the 'write'
+          // scope. Read-only methods (GET/HEAD/OPTIONS) are always allowed.
+          const scopes: string[] = Array.isArray(row.scopes)
+            ? row.scopes
+            : [];
+          const isMutation = !["GET", "HEAD", "OPTIONS"].includes(
+            req.method,
+          );
+          if (isMutation && !scopes.includes("write")) {
+            res.status(403).json({
+              success: false,
+              error:
+                "This API key is read-only. A key with the 'write' scope is required for this operation.",
+            });
+            return null;
+          }
           const within = await this.apiKeyService.checkPerKeyRateLimit(
             row.key_id,
             row.rate_limit_per_day,
@@ -2701,37 +2922,53 @@ export class SimpleOrchestrator {
       }
     }
 
+    // Accept the JWT from either the Authorization: Bearer header OR the
+    // auth_token httpOnly cookie. Many authenticated frontend pages send only
+    // credentials:'include' (cookie) with no Authorization header; without
+    // cookie support those requests 401 even when the route and session exist.
+    let token: string | null = null;
     const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    if (authHeader && authHeader.startsWith("Bearer ")) {
+      token = authHeader.slice(7);
+    } else {
+      const cookieHeader = req.headers.cookie;
+      if (cookieHeader) {
+        const match = cookieHeader.match(/(?:^|;)\s*auth_token=([^;]+)/);
+        if (match) token = decodeURIComponent(match[1]);
+      }
+    }
+
+    if (!token) {
       res.status(401).json({
         success: false,
-        error: "Authentication required. Provide a Bearer token or X-API-Key.",
+        error:
+          "Authentication required. Provide a Bearer token, auth_token cookie, or X-API-Key.",
       });
       return null;
     }
 
-    const token = authHeader.slice(7);
-    const jwtSecret = process.env.SUPABASE_JWT_SECRET;
+    const jwtSecret =
+      process.env.SUPABASE_JWT_SECRET || process.env.JWT_SECRET;
 
     if (!jwtSecret) {
       if (isProduction) {
         logger.error(
-          "SUPABASE_JWT_SECRET not set in production — rejecting request",
+          "SUPABASE_JWT_SECRET/JWT_SECRET not set in production — rejecting request",
         );
         res
           .status(500)
           .json({ success: false, error: "Authentication not configured" });
         return null;
       }
-      logger.warn("SUPABASE_JWT_SECRET not set — using synthetic dev user");
+      logger.warn("JWT secret not set — using synthetic dev user");
       return "dev-user";
     }
 
     try {
       const decoded = jwt.verify(token, jwtSecret, {
         algorithms: ["HS256"],
-      }) as { sub?: string; user_id?: string };
-      const userId = decoded.sub ?? decoded.user_id;
+      }) as { sub?: string; user_id?: string; id?: string };
+      const userId = decoded.sub ?? decoded.user_id ?? decoded.id;
       if (!userId) {
         res.status(401).json({
           success: false,
@@ -2860,6 +3097,7 @@ export class SimpleOrchestrator {
           warnings: [`Weather data unavailable for ${locationName}`],
           source: "N/A",
           timestamp: new Date().toISOString(),
+          issuedAt: null,
           windDescription: "N/A",
         };
       }
@@ -2894,6 +3132,9 @@ export class SimpleOrchestrator {
         warnings: first.warnings || [],
         source: data.source || "NOAA",
         timestamp: data.timestamp || new Date().toISOString(),
+        issuedAt: data.issuedAt
+          ? new Date(data.issuedAt).toISOString()
+          : data.timestamp || null,
         windDescription: first.windDescription || `${first.windSpeed || 0} kts`,
       };
     };
@@ -3036,6 +3277,14 @@ export class SimpleOrchestrator {
 
     return {
       success: true,
+      // Propagate the plan status, honest coverage disclaimer, plan-generation
+      // timestamp, and the weather-optimised route so the frontend can surface
+      // SAFETY_WARNING / COVERAGE_LIMITED banners, data-staleness colouring, and
+      // the isochrone overlay. These were previously dropped by the mapper.
+      status: plan.status ?? null,
+      coverageDisclaimer: plan.coverageDisclaimer ?? null,
+      timestamp: plan.timestamp ?? new Date().toISOString(),
+      weatherRoute: plan.weatherRoute ?? null,
       route: {
         distance: totalDistance,
         distanceNm: totalDistance,
@@ -3154,11 +3403,38 @@ export class SimpleOrchestrator {
   }
 
   private setupWebSocket() {
-    this.wss.on("connection", (ws: WebSocket) => {
-      logger.debug("WebSocket client connected");
+    this.wss.on("connection", (ws: WebSocket, req: any) => {
+      // Require a verified JWT on the upgrade. Native WebSocket clients cannot
+      // set custom headers, so the token is accepted via the `token` query
+      // param or the auth_token cookie. Unauthenticated sockets are closed so
+      // they can never receive another user's plan broadcasts.
+      const userId = this.authenticateWebSocket(req);
+      if (!userId) {
+        logger.warn("WebSocket connection rejected — authentication failed");
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "authentication_error",
+              error: "Authentication required",
+            }),
+          );
+        } catch {
+          /* ignore */
+        }
+        ws.close(1008, "Authentication required");
+        return;
+      }
+
+      (ws as any).userId = userId;
+      logger.debug({ userId }, "WebSocket client connected");
+      try {
+        ws.send(JSON.stringify({ type: "authenticated" }));
+      } catch {
+        /* ignore */
+      }
 
       ws.on("close", () => {
-        logger.debug("WebSocket client disconnected");
+        logger.debug({ userId }, "WebSocket client disconnected");
       });
 
       ws.on("error", (error: any) => {
@@ -3167,12 +3443,54 @@ export class SimpleOrchestrator {
     });
   }
 
-  private broadcastUpdate(update: any) {
+  /**
+   * Verify a WebSocket upgrade request and return the authenticated user id,
+   * or null. Mirrors verifyAuthAndGetUserId's JWT handling but reads the token
+   * from the URL query string (`?token=`) or the auth_token cookie since
+   * browser WebSocket clients cannot attach Authorization headers.
+   */
+  private authenticateWebSocket(req: any): string | null {
+    const isProduction = process.env.NODE_ENV === "production";
+    try {
+      let token: string | null = null;
+      const url = new URL(req?.url || "", "http://localhost");
+      token = url.searchParams.get("token");
+      if (!token && req?.headers?.cookie) {
+        const match = String(req.headers.cookie).match(
+          /(?:^|;)\s*auth_token=([^;]+)/,
+        );
+        if (match) token = decodeURIComponent(match[1]);
+      }
+      if (!token) return null;
+
+      const jwtSecret =
+        process.env.SUPABASE_JWT_SECRET || process.env.JWT_SECRET;
+      if (!jwtSecret) {
+        // Never grant realtime access without a configured secret in prod.
+        return isProduction ? null : "dev-user";
+      }
+      const decoded = jwt.verify(token, jwtSecret, {
+        algorithms: ["HS256"],
+      }) as { sub?: string; user_id?: string; id?: string };
+      return decoded.sub ?? decoded.user_id ?? decoded.id ?? null;
+    } catch (err: any) {
+      logger.warn({ err: err?.message }, "WebSocket JWT verification failed");
+      return null;
+    }
+  }
+
+  /**
+   * Send a realtime update. When `targetUserId` is provided the message is
+   * delivered ONLY to sockets belonging to that user — planning events carry
+   * the requester's vessel/coordinates and MUST never be broadcast to every
+   * connected client.
+   */
+  private broadcastUpdate(update: any, targetUserId?: string) {
     const message = JSON.stringify(update);
     this.wss.clients.forEach((client: WebSocket) => {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(message);
-      }
+      if (client.readyState !== WebSocket.OPEN) return;
+      if (targetUserId && (client as any).userId !== targetUserId) return;
+      client.send(message);
     });
   }
 
@@ -3411,16 +3729,22 @@ export class SimpleOrchestrator {
    */
   private async updateSubscription(data: any): Promise<void> {
     if (!this.postgres) return;
+    // UPSERT — a bare UPDATE silently affects 0 rows for first-time subscribers
+    // because nothing ever INSERTs into `subscriptions`, so Pro-gated features
+    // would 403 even for paying customers. Requires UNIQUE(user_id).
     await this.postgres.query(
-      `UPDATE subscriptions
-       SET tier = COALESCE($2, tier),
-           status = COALESCE($3, status),
-           current_period_start = COALESCE($4, current_period_start),
-           current_period_end = COALESCE($5, current_period_end),
-           stripe_customer_id = COALESCE($6, stripe_customer_id),
-           stripe_subscription_id = COALESCE($7, stripe_subscription_id),
-           updated_at = NOW()
-       WHERE user_id = $1`,
+      `INSERT INTO subscriptions (
+         user_id, tier, status, current_period_start, current_period_end,
+         stripe_customer_id, stripe_subscription_id, updated_at
+       ) VALUES ($1, COALESCE($2, 'free'), COALESCE($3, 'active'), $4, $5, $6, $7, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET
+           tier = COALESCE($2, subscriptions.tier),
+           status = COALESCE($3, subscriptions.status),
+           current_period_start = COALESCE($4, subscriptions.current_period_start),
+           current_period_end = COALESCE($5, subscriptions.current_period_end),
+           stripe_customer_id = COALESCE($6, subscriptions.stripe_customer_id),
+           stripe_subscription_id = COALESCE($7, subscriptions.stripe_subscription_id),
+           updated_at = NOW()`,
       [
         data.userId,
         data.tier ?? null,
@@ -3464,10 +3788,13 @@ export class SimpleOrchestrator {
       if (origin && allowedOrigins.includes(origin)) {
         res.setHeader("Access-Control-Allow-Origin", origin);
       }
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader(
+        "Access-Control-Allow-Methods",
+        "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+      );
       res.setHeader(
         "Access-Control-Allow-Headers",
-        "Content-Type, Authorization",
+        "Content-Type, Authorization, X-API-Key, X-CSRF-Token",
       );
       res.setHeader("Access-Control-Allow-Credentials", "true");
 
@@ -3685,6 +4012,7 @@ export class SimpleOrchestrator {
         dedupedMs.map(async (timeMs) => {
           const candidateRequest = {
             ...baseData,
+            userId, // scope realtime planning broadcasts to this requester
             departure: {
               ...baseData.departure,
               time: new Date(timeMs).toISOString(),
@@ -3701,6 +4029,10 @@ export class SimpleOrchestrator {
             departureTime: new Date(dedupedMs[i]).toISOString(),
             status: "ok" as const,
             plan: s.value.plan,
+            // Map each candidate through the same response shape the single
+            // /analyze endpoint returns so the frontend can render comparison
+            // cards consistently (status, safety decision, ETA, etc.).
+            analysis: this.mapPlanToAnalyzeResponse(s.value.plan),
           };
         }
         return {
@@ -3945,9 +4277,35 @@ export class SimpleOrchestrator {
       res.status(health.status === "unhealthy" ? 503 : 200).json(health);
     });
 
-    // Readiness probe for Kubernetes
+    // Readiness probe for Kubernetes/rollout gating. Actually exercise the
+    // Redis and Postgres dependencies — a pod with a dead pool must NOT report
+    // ready and receive traffic (the old hardcoded ready:true masked outages).
     this.app.get("/ready", async (req, res) => {
-      res.json({ ready: true });
+      const checks: Record<string, string> = {};
+      let ready = true;
+
+      if (this.redis) {
+        try {
+          const reply = await this.redis.ping();
+          checks.redis = reply === "PONG" ? "up" : "down";
+          if (reply !== "PONG") ready = false;
+        } catch {
+          checks.redis = "down";
+          ready = false;
+        }
+      }
+
+      if (this.postgres) {
+        try {
+          await this.postgres.query("SELECT 1");
+          checks.postgres = "up";
+        } catch {
+          checks.postgres = "down";
+          ready = false;
+        }
+      }
+
+      res.status(ready ? 200 : 503).json({ ready, checks });
     });
 
     // ------------------------------------------------------------------
@@ -4449,7 +4807,7 @@ export class SimpleOrchestrator {
           [
             fleetId,
             v.name,
-            v.type ?? null,
+            v.type ?? "other", // fleet_vessels.type is NOT NULL — default it
             v.length ?? null,
             v.beam ?? null,
             v.draft ?? null,
@@ -5005,6 +5363,363 @@ export class SimpleOrchestrator {
       } catch (err) {
         logger.error({ err, userId, passageId }, "Failed to delete passage");
         res.status(500).json({ error: "Failed to delete passage" });
+      }
+    });
+
+    // GET /api/passages/:id — fetch a single saved passage (owner-scoped).
+    // Registered AFTER /api/passages/recent so ':id' cannot shadow it.
+    this.app.get("/api/passages/:id", async (req, res) => {
+      if (
+        !(await this.checkRateLimit(req, res, {
+          bucket: "passages",
+          limit: 30,
+        }))
+      )
+        return;
+      const userId = await this.verifyAuthAndGetUserId(req, res);
+      if (!userId) return;
+      if (!this.redis)
+        return res.status(503).json({ error: "Persistence unavailable" });
+      try {
+        const blob = await this.redis.get(
+          passageDetailKey(userId, req.params.id),
+        );
+        if (!blob) return res.status(404).json({ error: "Passage not found" });
+        const record = JSON.parse(blob);
+        // Owner check — the Redis key is already user-scoped, but double-defend
+        // against any future key-format change.
+        if (record.userId && record.userId !== userId) {
+          return res.status(404).json({ error: "Passage not found" });
+        }
+        res.json({ passage: record });
+      } catch (err) {
+        logger.error(
+          { err, userId, id: req.params.id },
+          "Failed to fetch passage",
+        );
+        res.status(500).json({ error: "Failed to fetch passage" });
+      }
+    });
+
+    // POST /api/subscription/purchase-top-up — one-time Stripe checkout for a
+    // top-up pack. The webhook (handleCheckoutComplete → type:'top_up')
+    // credits bonus_passages once payment completes. Returns { sessionUrl }.
+    this.app.post("/api/subscription/purchase-top-up", async (req, res) => {
+      if (
+        !(await this.checkRateLimit(req, res, { bucket: "billing", limit: 10 }))
+      )
+        return;
+      const userId = await this.verifyAuthAndGetUserId(req, res);
+      if (!userId) return;
+      const parsed = z
+        .object({ pack: z.enum(["small", "large"]) })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        return res
+          .status(400)
+          .json({ error: "pack must be 'small' or 'large'" });
+      }
+      const pack = parsed.data.pack;
+      const priceId = TOP_UP_PACKS[pack]?.stripePriceId;
+      if (
+        !priceId ||
+        priceId === "STRIPE_TOPUP_5_PRICE_ID" ||
+        priceId === "STRIPE_TOPUP_10_PRICE_ID"
+      ) {
+        logger.error({ pack }, "Top-up Stripe price id env var missing");
+        return res
+          .status(503)
+          .json({ error: "Top-up billing not configured — contact support" });
+      }
+      try {
+        let email: string | undefined;
+        if (this.postgres) {
+          const r = await this.postgres.query(
+            "SELECT email FROM profiles WHERE id = $1",
+            [userId],
+          );
+          email = r.rows[0]?.email;
+        }
+        const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "https://helmwise.co";
+        const session = await this.stripeService.createTopUpCheckoutSession(
+          userId,
+          priceId,
+          pack,
+          `${appUrl}/pricing?topup=success`,
+          `${appUrl}/pricing?topup=canceled`,
+          email,
+        );
+        res.json({ sessionUrl: session.url });
+      } catch (error) {
+        logger.error({ error, userId, pack }, "Top-up checkout creation failed");
+        res.status(500).json({ error: "Failed to start top-up checkout" });
+      }
+    });
+
+    // POST /api/analytics/track — best-effort product analytics ingestion.
+    // Never fails the caller on a storage error (analytics must not break UX),
+    // but requires auth so events are attributable and not spoofable at scale.
+    this.app.post("/api/analytics/track", async (req, res) => {
+      const userId = await this.verifyAuthAndGetUserId(req, res);
+      if (!userId) return;
+      const parsed = z
+        .object({
+          event: z.string().min(1).max(200),
+          properties: z.record(z.unknown()).optional(),
+          sessionId: z.string().max(200).optional(),
+          pageUrl: z.string().max(2000).optional(),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: "Invalid analytics event" });
+      }
+      if (!this.postgres) return res.json({ success: true, stored: false });
+      try {
+        await this.postgres.query(
+          `INSERT INTO analytics_events (event_name, user_id, session_id, properties, page_url)
+           VALUES ($1, $2, $3, $4::jsonb, $5)`,
+          [
+            parsed.data.event,
+            userId,
+            parsed.data.sessionId ?? null,
+            JSON.stringify(parsed.data.properties ?? {}),
+            parsed.data.pageUrl ?? null,
+          ],
+        );
+        res.json({ success: true, stored: true });
+      } catch (error) {
+        logger.warn({ error, userId }, "Analytics track insert failed");
+        res.json({ success: true, stored: false });
+      }
+    });
+
+    // GET /api/usage/summary — current-month passage usage vs plan limit.
+    this.app.get("/api/usage/summary", async (req, res) => {
+      if (
+        !(await this.checkRateLimit(req, res, { bucket: "profile", limit: 60 }))
+      )
+        return;
+      const userId = await this.verifyAuthAndGetUserId(req, res);
+      if (!userId) return;
+      if (!this.postgres) {
+        return res.json({
+          used: 0,
+          tier: "free",
+          limit: PLANS.free.limits.passagesPerMonth,
+          bonusPassages: 0,
+        });
+      }
+      try {
+        const usage = await this.postgres.query(
+          `SELECT COUNT(*)::int AS used FROM usage_events
+             WHERE user_id = $1 AND action = 'passage_planned'
+               AND created_at >= date_trunc('month', CURRENT_DATE)`,
+          [userId],
+        );
+        const profile = await this.postgres.query(
+          "SELECT subscription_tier, bonus_passages FROM profiles WHERE id = $1",
+          [userId],
+        );
+        const tier = (profile.rows[0]?.subscription_tier ??
+          "free") as keyof typeof PLANS;
+        const limit =
+          PLANS[tier]?.limits.passagesPerMonth ??
+          PLANS.free.limits.passagesPerMonth;
+        res.json({
+          used: usage.rows[0]?.used ?? 0,
+          tier,
+          limit,
+          bonusPassages: profile.rows[0]?.bonus_passages ?? 0,
+          periodStart: new Date(
+            new Date().getFullYear(),
+            new Date().getMonth(),
+            1,
+          ).toISOString(),
+        });
+      } catch (error) {
+        logger.error({ error, userId }, "Usage summary query failed");
+        res.status(500).json({ error: "Failed to load usage summary" });
+      }
+    });
+
+    // GET /api/dashboard/stats — lightweight account dashboard counters.
+    this.app.get("/api/dashboard/stats", async (req, res) => {
+      if (
+        !(await this.checkRateLimit(req, res, { bucket: "profile", limit: 60 }))
+      )
+        return;
+      const userId = await this.verifyAuthAndGetUserId(req, res);
+      if (!userId) return;
+      let savedPassages = 0;
+      if (this.redis) {
+        try {
+          savedPassages = await this.redis.zcard(passagesKey(userId));
+        } catch (err) {
+          logger.warn({ err, userId }, "Dashboard passage count failed");
+        }
+      }
+      let tier = "free";
+      let bonusPassages = 0;
+      let passagesThisMonth = 0;
+      if (this.postgres) {
+        try {
+          const profile = await this.postgres.query(
+            "SELECT subscription_tier, bonus_passages FROM profiles WHERE id = $1",
+            [userId],
+          );
+          tier = profile.rows[0]?.subscription_tier ?? "free";
+          bonusPassages = profile.rows[0]?.bonus_passages ?? 0;
+          const usage = await this.postgres.query(
+            `SELECT COUNT(*)::int AS used FROM usage_events
+               WHERE user_id = $1 AND action = 'passage_planned'
+                 AND created_at >= date_trunc('month', CURRENT_DATE)`,
+            [userId],
+          );
+          passagesThisMonth = usage.rows[0]?.used ?? 0;
+        } catch (err) {
+          logger.warn({ err, userId }, "Dashboard stats query failed");
+        }
+      }
+      res.json({
+        savedPassages,
+        passagesThisMonth,
+        tier,
+        bonusPassages,
+      });
+    });
+
+    // GET /api/user/data-export — GDPR data portability. Returns a JSON blob
+    // of everything we hold for the caller. Owner-scoped by the verified id.
+    this.app.get("/api/user/data-export", async (req, res) => {
+      if (
+        !(await this.checkRateLimit(req, res, { bucket: "profile", limit: 10 }))
+      )
+        return;
+      const userId = await this.verifyAuthAndGetUserId(req, res);
+      if (!userId) return;
+      const exported: Record<string, unknown> = {
+        exportedAt: new Date().toISOString(),
+        userId,
+      };
+      try {
+        if (this.postgres) {
+          const profile = await this.postgres.query(
+            "SELECT * FROM profiles WHERE id = $1",
+            [userId],
+          );
+          exported.profile = profile.rows[0] ?? null;
+          const subscription = await this.postgres.query(
+            "SELECT * FROM subscriptions WHERE user_id = $1",
+            [userId],
+          );
+          exported.subscriptions = subscription.rows;
+          const usage = await this.postgres.query(
+            `SELECT action, metadata, created_at FROM usage_events
+               WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1000`,
+            [userId],
+          );
+          exported.usageEvents = usage.rows;
+        }
+        if (this.redis) {
+          const ids = (await this.redis.zrevrange(
+            passagesKey(userId),
+            0,
+            999,
+          )) as string[];
+          if (ids.length > 0) {
+            const blobs = await this.redis.mget(
+              ...ids.map((id) => passageDetailKey(userId, id)),
+            );
+            exported.savedPassages = blobs
+              .filter((b): b is string => typeof b === "string")
+              .map((b) => JSON.parse(b));
+          } else {
+            exported.savedPassages = [];
+          }
+        }
+        res.setHeader("Content-Type", "application/json");
+        res.setHeader(
+          "Content-Disposition",
+          `attachment; filename="helmwise-export-${Date.now()}.json"`,
+        );
+        res.send(JSON.stringify(exported, null, 2));
+      } catch (error) {
+        logger.error({ error, userId }, "Data export failed");
+        res.status(500).json({ error: "Data export failed" });
+      }
+    });
+
+    // POST /api/user/delete — GDPR erasure. Requires email confirmation that
+    // matches the account. Deletes profile (cascades to subscriptions, usage,
+    // etc. via ON DELETE CASCADE) and all Redis-persisted passages.
+    this.app.post("/api/user/delete", async (req, res) => {
+      if (
+        !(await this.checkRateLimit(req, res, { bucket: "profile", limit: 5 }))
+      )
+        return;
+      const userId = await this.verifyAuthAndGetUserId(req, res);
+      if (!userId) return;
+      const parsed = z
+        .object({ confirmEmail: z.string().email() })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        return res
+          .status(400)
+          .json({ error: "confirmEmail is required to delete your account" });
+      }
+      if (!this.postgres) {
+        return res
+          .status(503)
+          .json({ error: "Account deletion unavailable (DB not configured)" });
+      }
+      try {
+        const profile = await this.postgres.query(
+          "SELECT email FROM profiles WHERE id = $1",
+          [userId],
+        );
+        const accountEmail = profile.rows[0]?.email;
+        if (!accountEmail) {
+          return res.status(404).json({ error: "Account not found" });
+        }
+        if (
+          accountEmail.trim().toLowerCase() !==
+          parsed.data.confirmEmail.trim().toLowerCase()
+        ) {
+          return res
+            .status(400)
+            .json({ error: "Confirmation email does not match account email" });
+        }
+        // Purge Redis-persisted passages first (best-effort).
+        if (this.redis) {
+          try {
+            const ids = (await this.redis.zrange(
+              passagesKey(userId),
+              0,
+              -1,
+            )) as string[];
+            if (ids.length > 0) {
+              await this.redis.del(
+                ...ids.map((id) => passageDetailKey(userId, id)),
+              );
+            }
+            await this.redis.del(passagesKey(userId));
+          } catch (err) {
+            logger.warn(
+              { err, userId },
+              "Redis passage purge during account delete failed",
+            );
+          }
+        }
+        // Delete the profile row — FK ON DELETE CASCADE removes subscriptions,
+        // usage_events, and other user-owned rows.
+        await this.postgres.query("DELETE FROM profiles WHERE id = $1", [
+          userId,
+        ]);
+        logger.info({ userId }, "Account deleted (GDPR erasure)");
+        res.json({ success: true });
+      } catch (error) {
+        logger.error({ error, userId }, "Account deletion failed");
+        res.status(500).json({ error: "Account deletion failed" });
       }
     });
 

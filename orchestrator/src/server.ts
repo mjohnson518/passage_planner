@@ -30,6 +30,12 @@
 //   - POST /api/fleet/invitations/:token/accept           (B5)
 //   - POST /api/fleet/invitations/:token/reject           (B5)
 //   - CronService.start() in SimpleOrchestrator.start()    (B4)
+//   - GET /api/passages/:id           (single-passage detail)          (B1)
+//   - POST /api/subscription/purchase-top-up   (top-up packs)          (B1)
+//   - GET /api/usage/summary          (settings billing tab)           (B1)
+//   - GET /api/dashboard/stats        (account dashboard)              (B1)
+//   - POST /api/analytics/track       (product analytics ingestion)    (B1)
+//   - GET /api/user/data-export, POST /api/user/delete  (privacy page) (B1)
 //
 // What still needs migration
 // --------------------------
@@ -38,19 +44,14 @@
 // migrates them, they 404 in production (frontend handles the error
 // path gracefully but the feature is offline):
 //
-//   - GET /api/dashboard/stats        (called by frontend/app/dashboard)
 //   - POST /api/feedback              (FeedbackWidget)
 //   - GET / POST /api/boats           (boat-profile management)
 //   - GET /api/weather/current        (lightweight weather card)
-//   - GET /api/passages/:id           (single-passage detail)
 //   - POST /api/passages/:id/export   (per-passage GPX/PDF export)
 //   - POST /api/passages/export/bulk  (multi-passage export)
-//   - POST /api/subscription/purchase-top-up   (Premium top-up packs)
-//   - GET /api/usage/summary          (settings billing tab)
 //   - POST /api/auth/signup, /api/auth/login, /api/auth/refresh
 //       (auth runs via Supabase in production; these are CSRF-protected
 //        cookie endpoints that the frontend uses opportunistically)
-//   - GET /api/user/data-export, POST /api/user/delete  (privacy page)
 //   - POST /api/user/api-key, /api/user/api-key/generate (Pro tier)
 //   - GET /api/admin/users / metrics / revenue / system / analytics
 //       (admin pages — feature-flagged, not user-facing)
