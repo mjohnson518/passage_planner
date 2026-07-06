@@ -88,6 +88,7 @@ CREATE INDEX IF NOT EXISTS idx_feature_flags_name ON feature_flags(flag_name);
 CREATE INDEX IF NOT EXISTS idx_feature_flags_enabled ON feature_flags(enabled);
 
 -- Trigger for feature_flags updated_at
+DROP TRIGGER IF EXISTS update_feature_flags_updated_at ON feature_flags;
 CREATE TRIGGER update_feature_flags_updated_at BEFORE UPDATE ON feature_flags
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
@@ -146,6 +147,7 @@ ALTER TABLE performance_metrics ENABLE ROW LEVEL SECURITY;
 ALTER TABLE user_onboarding ENABLE ROW LEVEL SECURITY;
 
 -- Admins can view all analytics
+DROP POLICY IF EXISTS "Admins can view all analytics" ON analytics_events;
 CREATE POLICY "Admins can view all analytics" ON analytics_events
     FOR SELECT USING (
         EXISTS (
@@ -156,10 +158,12 @@ CREATE POLICY "Admins can view all analytics" ON analytics_events
     );
 
 -- Anyone can insert analytics (for tracking)
+DROP POLICY IF EXISTS "Anyone can insert analytics" ON analytics_events;
 CREATE POLICY "Anyone can insert analytics" ON analytics_events
     FOR INSERT WITH CHECK (true);
 
 -- Admins can view all errors
+DROP POLICY IF EXISTS "Admins can view all errors" ON error_logs;
 CREATE POLICY "Admins can view all errors" ON error_logs
     FOR ALL USING (
         EXISTS (
@@ -170,14 +174,17 @@ CREATE POLICY "Admins can view all errors" ON error_logs
     );
 
 -- Anyone can insert errors (for reporting)
+DROP POLICY IF EXISTS "Anyone can insert errors" ON error_logs;
 CREATE POLICY "Anyone can insert errors" ON error_logs
     FOR INSERT WITH CHECK (true);
 
 -- Anyone can read feature flags
+DROP POLICY IF EXISTS "Anyone can read feature flags" ON feature_flags;
 CREATE POLICY "Anyone can read feature flags" ON feature_flags
     FOR SELECT USING (true);
 
 -- Admins can manage feature flags
+DROP POLICY IF EXISTS "Admins can manage feature flags" ON feature_flags;
 CREATE POLICY "Admins can manage feature flags" ON feature_flags
     FOR ALL USING (
         EXISTS (
@@ -188,14 +195,17 @@ CREATE POLICY "Admins can manage feature flags" ON feature_flags
     );
 
 -- Users can view their own onboarding
+DROP POLICY IF EXISTS "Users can view own onboarding" ON user_onboarding;
 CREATE POLICY "Users can view own onboarding" ON user_onboarding
     FOR SELECT USING (auth.uid() = user_id);
 
 -- Users can update their own onboarding
+DROP POLICY IF EXISTS "Users can update own onboarding" ON user_onboarding;
 CREATE POLICY "Users can update own onboarding" ON user_onboarding
     FOR UPDATE USING (auth.uid() = user_id);
 
 -- Users can insert their own onboarding
+DROP POLICY IF EXISTS "Users can insert own onboarding" ON user_onboarding;
 CREATE POLICY "Users can insert own onboarding" ON user_onboarding
     FOR INSERT WITH CHECK (auth.uid() = user_id);
 

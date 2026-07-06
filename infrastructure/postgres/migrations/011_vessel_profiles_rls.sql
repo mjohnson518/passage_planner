@@ -11,24 +11,29 @@ ALTER TABLE passage_checklists ENABLE ROW LEVEL SECURITY;
 ALTER TABLE passage_checklist_completions ENABLE ROW LEVEL SECURITY;
 
 -- vessel_profiles policies (direct user_id reference)
+DROP POLICY IF EXISTS "Users can view their own vessel profiles" ON vessel_profiles;
 CREATE POLICY "Users can view their own vessel profiles"
     ON vessel_profiles FOR SELECT
     USING (auth.uid() = user_id);
 
+DROP POLICY IF EXISTS "Users can create their own vessel profiles" ON vessel_profiles;
 CREATE POLICY "Users can create their own vessel profiles"
     ON vessel_profiles FOR INSERT
     WITH CHECK (auth.uid() = user_id);
 
+DROP POLICY IF EXISTS "Users can update their own vessel profiles" ON vessel_profiles;
 CREATE POLICY "Users can update their own vessel profiles"
     ON vessel_profiles FOR UPDATE
     USING (auth.uid() = user_id)
     WITH CHECK (auth.uid() = user_id);
 
+DROP POLICY IF EXISTS "Users can delete their own vessel profiles" ON vessel_profiles;
 CREATE POLICY "Users can delete their own vessel profiles"
     ON vessel_profiles FOR DELETE
     USING (auth.uid() = user_id);
 
 -- vessel_maintenance policies (via vessel_profiles)
+DROP POLICY IF EXISTS "Users can view their vessel maintenance" ON vessel_maintenance;
 CREATE POLICY "Users can view their vessel maintenance"
     ON vessel_maintenance FOR SELECT
     USING (
@@ -39,6 +44,7 @@ CREATE POLICY "Users can view their vessel maintenance"
         )
     );
 
+DROP POLICY IF EXISTS "Users can manage their vessel maintenance" ON vessel_maintenance;
 CREATE POLICY "Users can manage their vessel maintenance"
     ON vessel_maintenance FOR INSERT
     WITH CHECK (
@@ -49,6 +55,7 @@ CREATE POLICY "Users can manage their vessel maintenance"
         )
     );
 
+DROP POLICY IF EXISTS "Users can update their vessel maintenance" ON vessel_maintenance;
 CREATE POLICY "Users can update their vessel maintenance"
     ON vessel_maintenance FOR UPDATE
     USING (
@@ -59,6 +66,7 @@ CREATE POLICY "Users can update their vessel maintenance"
         )
     );
 
+DROP POLICY IF EXISTS "Users can delete their vessel maintenance" ON vessel_maintenance;
 CREATE POLICY "Users can delete their vessel maintenance"
     ON vessel_maintenance FOR DELETE
     USING (
@@ -70,6 +78,7 @@ CREATE POLICY "Users can delete their vessel maintenance"
     );
 
 -- safety_equipment policies (via vessel_profiles)
+DROP POLICY IF EXISTS "Users can view their safety equipment" ON safety_equipment;
 CREATE POLICY "Users can view their safety equipment"
     ON safety_equipment FOR SELECT
     USING (
@@ -80,6 +89,7 @@ CREATE POLICY "Users can view their safety equipment"
         )
     );
 
+DROP POLICY IF EXISTS "Users can manage their safety equipment" ON safety_equipment;
 CREATE POLICY "Users can manage their safety equipment"
     ON safety_equipment FOR INSERT
     WITH CHECK (
@@ -90,6 +100,7 @@ CREATE POLICY "Users can manage their safety equipment"
         )
     );
 
+DROP POLICY IF EXISTS "Users can update their safety equipment" ON safety_equipment;
 CREATE POLICY "Users can update their safety equipment"
     ON safety_equipment FOR UPDATE
     USING (
@@ -100,6 +111,7 @@ CREATE POLICY "Users can update their safety equipment"
         )
     );
 
+DROP POLICY IF EXISTS "Users can delete their safety equipment" ON safety_equipment;
 CREATE POLICY "Users can delete their safety equipment"
     ON safety_equipment FOR DELETE
     USING (
@@ -112,26 +124,31 @@ CREATE POLICY "Users can delete their safety equipment"
 
 -- checklist_templates policies
 -- User-owned templates
+DROP POLICY IF EXISTS "Users can view their own templates" ON checklist_templates;
 CREATE POLICY "Users can view their own templates"
     ON checklist_templates FOR SELECT
     USING (
         user_id = auth.uid() OR user_id IS NULL -- Allow viewing default templates
     );
 
+DROP POLICY IF EXISTS "Users can create their own templates" ON checklist_templates;
 CREATE POLICY "Users can create their own templates"
     ON checklist_templates FOR INSERT
     WITH CHECK (user_id = auth.uid());
 
+DROP POLICY IF EXISTS "Users can update their own templates" ON checklist_templates;
 CREATE POLICY "Users can update their own templates"
     ON checklist_templates FOR UPDATE
     USING (user_id = auth.uid())
     WITH CHECK (user_id = auth.uid());
 
+DROP POLICY IF EXISTS "Users can delete their own templates" ON checklist_templates;
 CREATE POLICY "Users can delete their own templates"
     ON checklist_templates FOR DELETE
     USING (user_id = auth.uid());
 
 -- checklist_items policies (via checklist_templates)
+DROP POLICY IF EXISTS "Users can view checklist items" ON checklist_items;
 CREATE POLICY "Users can view checklist items"
     ON checklist_items FOR SELECT
     USING (
@@ -142,6 +159,7 @@ CREATE POLICY "Users can view checklist items"
         )
     );
 
+DROP POLICY IF EXISTS "Users can manage their checklist items" ON checklist_items;
 CREATE POLICY "Users can manage their checklist items"
     ON checklist_items FOR INSERT
     WITH CHECK (
@@ -152,6 +170,7 @@ CREATE POLICY "Users can manage their checklist items"
         )
     );
 
+DROP POLICY IF EXISTS "Users can update their checklist items" ON checklist_items;
 CREATE POLICY "Users can update their checklist items"
     ON checklist_items FOR UPDATE
     USING (
@@ -162,6 +181,7 @@ CREATE POLICY "Users can update their checklist items"
         )
     );
 
+DROP POLICY IF EXISTS "Users can delete their checklist items" ON checklist_items;
 CREATE POLICY "Users can delete their checklist items"
     ON checklist_items FOR DELETE
     USING (
@@ -174,6 +194,7 @@ CREATE POLICY "Users can delete their checklist items"
 
 -- passage_checklists policies
 -- Note: passage_id is a VARCHAR that references the passage - we need to join to passages table
+DROP POLICY IF EXISTS "Users can view their passage checklists" ON passage_checklists;
 CREATE POLICY "Users can view their passage checklists"
     ON passage_checklists FOR SELECT
     USING (
@@ -184,6 +205,7 @@ CREATE POLICY "Users can view their passage checklists"
         )
     );
 
+DROP POLICY IF EXISTS "Users can create passage checklists" ON passage_checklists;
 CREATE POLICY "Users can create passage checklists"
     ON passage_checklists FOR INSERT
     WITH CHECK (
@@ -194,6 +216,7 @@ CREATE POLICY "Users can create passage checklists"
         )
     );
 
+DROP POLICY IF EXISTS "Users can update their passage checklists" ON passage_checklists;
 CREATE POLICY "Users can update their passage checklists"
     ON passage_checklists FOR UPDATE
     USING (
@@ -204,6 +227,7 @@ CREATE POLICY "Users can update their passage checklists"
         )
     );
 
+DROP POLICY IF EXISTS "Users can delete their passage checklists" ON passage_checklists;
 CREATE POLICY "Users can delete their passage checklists"
     ON passage_checklists FOR DELETE
     USING (
@@ -215,6 +239,7 @@ CREATE POLICY "Users can delete their passage checklists"
     );
 
 -- passage_checklist_completions policies (via passage_checklists)
+DROP POLICY IF EXISTS "Users can view their checklist completions" ON passage_checklist_completions;
 CREATE POLICY "Users can view their checklist completions"
     ON passage_checklist_completions FOR SELECT
     USING (
@@ -226,6 +251,7 @@ CREATE POLICY "Users can view their checklist completions"
         )
     );
 
+DROP POLICY IF EXISTS "Users can create checklist completions" ON passage_checklist_completions;
 CREATE POLICY "Users can create checklist completions"
     ON passage_checklist_completions FOR INSERT
     WITH CHECK (
@@ -237,6 +263,7 @@ CREATE POLICY "Users can create checklist completions"
         )
     );
 
+DROP POLICY IF EXISTS "Users can update their checklist completions" ON passage_checklist_completions;
 CREATE POLICY "Users can update their checklist completions"
     ON passage_checklist_completions FOR UPDATE
     USING (
@@ -248,6 +275,7 @@ CREATE POLICY "Users can update their checklist completions"
         )
     );
 
+DROP POLICY IF EXISTS "Users can delete their checklist completions" ON passage_checklist_completions;
 CREATE POLICY "Users can delete their checklist completions"
     ON passage_checklist_completions FOR DELETE
     USING (

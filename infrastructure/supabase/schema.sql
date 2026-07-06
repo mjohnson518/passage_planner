@@ -149,14 +149,19 @@ CREATE TABLE IF NOT EXISTS usage_records (
 -- ANALYTICS EVENTS TABLE
 -- ============================================================================
 
+-- Canonical shape MUST match migration 009_analytics_events.sql (event_name /
+-- properties). AnalyticsService reads event_name; a divergent event_type shape
+-- here would win the CREATE-IF-NOT-EXISTS race and break analytics inserts.
 CREATE TABLE IF NOT EXISTS analytics_events (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  event_name TEXT NOT NULL,
   user_id UUID REFERENCES profiles(id) ON DELETE SET NULL,
-  event_type TEXT NOT NULL,
-  event_data JSONB DEFAULT '{}'::JSONB,
   session_id TEXT,
-  ip_address INET,
+  properties JSONB DEFAULT '{}'::JSONB,
+  page_url TEXT,
+  referrer TEXT,
   user_agent TEXT,
+  ip_address INET,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -164,15 +169,27 @@ CREATE TABLE IF NOT EXISTS analytics_events (
 -- USER FEEDBACK TABLE
 -- ============================================================================
 
+-- Canonical shape MUST match migration 008_user_feedback.sql (feedback_text +
+-- context columns). frontend/app/api/feedback/route.ts inserts feedback_text /
+-- page_url / user_agent / contact_email / browser_info; the old title/
+-- description shape here caused every submission to fail a NOT NULL check.
 CREATE TABLE IF NOT EXISTS user_feedback (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
   user_id UUID REFERENCES profiles(id) ON DELETE SET NULL,
   feedback_type TEXT NOT NULL CHECK (feedback_type IN ('bug', 'feature', 'general', 'safety')),
-  title TEXT NOT NULL,
-  description TEXT NOT NULL,
-  priority TEXT DEFAULT 'medium' CHECK (priority IN ('low', 'medium', 'high', 'critical')),
-  status TEXT DEFAULT 'new' CHECK (status IN ('new', 'in_progress', 'resolved', 'closed')),
-  metadata JSONB DEFAULT '{}'::JSONB,
+  feedback_text TEXT NOT NULL,
+  page_url TEXT,
+  user_agent TEXT,
+  screenshot_url TEXT,
+  contact_email TEXT,
+  browser_info JSONB,
+  device_info JSONB,
+  session_data JSONB,
+  priority TEXT CHECK (priority IN ('low', 'medium', 'high', 'critical')),
+  status TEXT DEFAULT 'new' CHECK (status IN ('new', 'reviewing', 'resolved', 'closed')),
+  assigned_to UUID REFERENCES profiles(id),
+  resolved_at TIMESTAMPTZ,
+  resolution_notes TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW(),
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -194,7 +211,7 @@ CREATE INDEX IF NOT EXISTS idx_passages_departure_time ON passages(departure_tim
 CREATE INDEX IF NOT EXISTS idx_waypoints_passage ON waypoints(passage_id, sequence_number);
 CREATE INDEX IF NOT EXISTS idx_usage_records_user ON usage_records(user_id);
 CREATE INDEX IF NOT EXISTS idx_analytics_events_user ON analytics_events(user_id);
-CREATE INDEX IF NOT EXISTS idx_analytics_events_type ON analytics_events(event_type);
+CREATE INDEX IF NOT EXISTS idx_analytics_events_name ON analytics_events(event_name);
 
 -- ============================================================================
 -- ROW LEVEL SECURITY (RLS) - Users can only see their own data

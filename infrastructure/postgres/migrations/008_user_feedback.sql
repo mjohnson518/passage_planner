@@ -59,6 +59,7 @@ BEGIN
 END;
 $$ language 'plpgsql';
 
+DROP TRIGGER IF EXISTS update_user_feedback_updated_at ON user_feedback;
 CREATE TRIGGER update_user_feedback_updated_at BEFORE UPDATE ON user_feedback
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
@@ -67,14 +68,17 @@ ALTER TABLE user_feedback ENABLE ROW LEVEL SECURITY;
 ALTER TABLE feedback_responses ENABLE ROW LEVEL SECURITY;
 
 -- Users can view their own feedback
+DROP POLICY IF EXISTS "Users can view own feedback" ON user_feedback;
 CREATE POLICY "Users can view own feedback" ON user_feedback
     FOR SELECT USING (auth.uid() = user_id);
 
 -- Users can create feedback
+DROP POLICY IF EXISTS "Users can create feedback" ON user_feedback;
 CREATE POLICY "Users can create feedback" ON user_feedback
     FOR INSERT WITH CHECK (true);
 
 -- Only admins can update/delete feedback
+DROP POLICY IF EXISTS "Admins can manage all feedback" ON user_feedback;
 CREATE POLICY "Admins can manage all feedback" ON user_feedback
     FOR ALL USING (
         EXISTS (
@@ -85,6 +89,7 @@ CREATE POLICY "Admins can manage all feedback" ON user_feedback
     );
 
 -- Admins can manage responses
+DROP POLICY IF EXISTS "Admins can manage responses" ON feedback_responses;
 CREATE POLICY "Admins can manage responses" ON feedback_responses
     FOR ALL USING (
         EXISTS (
@@ -95,6 +100,7 @@ CREATE POLICY "Admins can manage responses" ON feedback_responses
     );
 
 -- Users can view responses to their feedback
+DROP POLICY IF EXISTS "Users can view responses to their feedback" ON feedback_responses;
 CREATE POLICY "Users can view responses to their feedback" ON feedback_responses
     FOR SELECT USING (
         EXISTS (

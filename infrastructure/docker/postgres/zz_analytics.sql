@@ -84,5 +84,11 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT cron.schedule('update-daily-revenue-metrics', '0 1 * * *', 'SELECT update_daily_revenue_metrics();');
+-- Schedule only when pg_cron is available (Supabase yes, local postgis no).
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
+    PERFORM cron.schedule('update-daily-revenue-metrics', '0 1 * * *', 'SELECT update_daily_revenue_metrics();');
+  END IF;
+END $$;
 

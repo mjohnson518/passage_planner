@@ -10,6 +10,9 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ../../infrastructure/docker/postgres:/docker-entrypoint-initdb.d
+      # Incremental migrations 007-024, applied on first init by
+      # /docker-entrypoint-initdb.d/zzz_apply_migrations.sh
+      - ../../infrastructure/postgres/migrations:/migrations:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U admin -d passage_planner"]
       interval: 10s
@@ -30,8 +33,9 @@ services:
 
   orchestrator:
     build:
-      context: ../../orchestrator
-      dockerfile: Dockerfile
+      # Monorepo root context: orchestrator/Dockerfile COPYs shared/ and agents/.
+      context: ../..
+      dockerfile: orchestrator/Dockerfile
     environment:
       NODE_ENV: development
       DATABASE_URL: postgresql://admin:secure_password@postgres:5432/passage_planner
@@ -49,8 +53,9 @@ services:
 
   frontend:
     build:
-      context: ../../frontend
-      dockerfile: Dockerfile
+      # Monorepo root context: frontend/Dockerfile COPYs shared/ and root package*.json.
+      context: ../..
+      dockerfile: frontend/Dockerfile
     environment:
       NEXT_PUBLIC_API_URL: http://localhost:8080
       NEXT_PUBLIC_WS_URL: ws://localhost:8081

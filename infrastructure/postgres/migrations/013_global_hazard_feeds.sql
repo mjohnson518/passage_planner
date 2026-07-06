@@ -47,12 +47,15 @@ CREATE INDEX IF NOT EXISTS idx_piracy_zones_source
 ALTER TABLE piracy_zones ENABLE ROW LEVEL SECURITY;
 
 -- Public safety data — readable by anyone (matches restricted_areas policy).
+DROP POLICY IF EXISTS "Anyone can read piracy zones" ON piracy_zones;
 CREATE POLICY "Anyone can read piracy zones" ON piracy_zones
     FOR SELECT USING (true);
 
 -- Only the service role (cron ingester) writes.
+DROP POLICY IF EXISTS "Service can insert piracy zones" ON piracy_zones;
 CREATE POLICY "Service can insert piracy zones" ON piracy_zones
     FOR INSERT WITH CHECK (true);
+DROP POLICY IF EXISTS "Service can update piracy zones" ON piracy_zones;
 CREATE POLICY "Service can update piracy zones" ON piracy_zones
     FOR UPDATE USING (true);
 
@@ -91,10 +94,13 @@ CREATE INDEX IF NOT EXISTS idx_navarea_warnings_navarea
 
 ALTER TABLE navarea_warnings ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Anyone can read navarea warnings" ON navarea_warnings;
 CREATE POLICY "Anyone can read navarea warnings" ON navarea_warnings
     FOR SELECT USING (true);
+DROP POLICY IF EXISTS "Service can insert navarea warnings" ON navarea_warnings;
 CREATE POLICY "Service can insert navarea warnings" ON navarea_warnings
     FOR INSERT WITH CHECK (true);
+DROP POLICY IF EXISTS "Service can update navarea warnings" ON navarea_warnings;
 CREATE POLICY "Service can update navarea warnings" ON navarea_warnings
     FOR UPDATE USING (true);
 
@@ -123,9 +129,12 @@ CREATE INDEX IF NOT EXISTS idx_ice_hazards_source_region
 
 ALTER TABLE ice_hazards ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Anyone can read ice hazards" ON ice_hazards;
 CREATE POLICY "Anyone can read ice hazards" ON ice_hazards
     FOR SELECT USING (true);
+DROP POLICY IF EXISTS "Service can insert ice hazards" ON ice_hazards;
 CREATE POLICY "Service can insert ice hazards" ON ice_hazards
     FOR INSERT WITH CHECK (true);
+DROP POLICY IF EXISTS "Service can update ice hazards" ON ice_hazards;
 CREATE POLICY "Service can update ice hazards" ON ice_hazards
     FOR UPDATE USING (true);

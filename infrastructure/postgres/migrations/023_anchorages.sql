@@ -21,6 +21,12 @@
 -- hazards table, map-tile overlays, push alerts, scraping other databases.
 -- ============================================================================
 
+-- Required extensions (self-contained, matching the migration 013 pattern that
+-- inlines `CREATE EXTENSION postgis`). pg_trgm powers the GIN name index below;
+-- pgcrypto is defensive for gen_random_uuid() on PG < 13.
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
 -- ----------------------------------------------------------------------------
 -- anchorages — one POI per location
 -- ----------------------------------------------------------------------------
@@ -41,8 +47,11 @@ CREATE TABLE IF NOT EXISTS public.anchorages (
   -- Derived aggregates, kept in sync via triggers on anchorage_notes.
   notes_count         INTEGER NOT NULL DEFAULT 0,
   last_note_at        TIMESTAMPTZ,
-  -- Metadata
-  created_by          UUID NOT NULL REFERENCES auth.users(id) ON DELETE SET NULL,
+  -- Metadata. Anchorages are community data meant to outlive their author, so
+  -- ON DELETE SET NULL keeps the POI when the creator's account is erased. The
+  -- column must therefore be NULLable — a NOT NULL here would make the SET NULL
+  -- action violate the constraint and block user (GDPR) deletion entirely.
+  created_by          UUID REFERENCES auth.users(id) ON DELETE SET NULL,
   created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   -- GENERATED ALWAYS: geom mirrors lat/lon for fast spatial queries.

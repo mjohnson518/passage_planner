@@ -27,14 +27,17 @@ CREATE INDEX IF NOT EXISTS idx_usage_events_created_at
 ALTER TABLE usage_events ENABLE ROW LEVEL SECURITY;
 
 -- Users can view their own usage
+DROP POLICY IF EXISTS "Users can view own usage" ON usage_events;
 CREATE POLICY "Users can view own usage" ON usage_events
     FOR SELECT USING (auth.uid() = user_id);
 
 -- System can insert usage (service role)
+DROP POLICY IF EXISTS "Service can insert usage" ON usage_events;
 CREATE POLICY "Service can insert usage" ON usage_events
     FOR INSERT WITH CHECK (true);
 
 -- Admins can view all usage
+DROP POLICY IF EXISTS "Admins can view all usage" ON usage_events;
 CREATE POLICY "Admins can view all usage" ON usage_events
     FOR SELECT USING (
         EXISTS (
@@ -85,14 +88,17 @@ CREATE INDEX IF NOT EXISTS idx_safety_audit_logs_critical
 ALTER TABLE safety_audit_logs ENABLE ROW LEVEL SECURITY;
 
 -- Users can view their own audit logs
+DROP POLICY IF EXISTS "Users can view own audit logs" ON safety_audit_logs;
 CREATE POLICY "Users can view own audit logs" ON safety_audit_logs
     FOR SELECT USING (auth.uid() = user_id);
 
 -- Service can insert audit logs
+DROP POLICY IF EXISTS "Service can insert audit logs" ON safety_audit_logs;
 CREATE POLICY "Service can insert audit logs" ON safety_audit_logs
     FOR INSERT WITH CHECK (true);
 
 -- Admins can view all audit logs (required for incident investigation)
+DROP POLICY IF EXISTS "Admins can view all audit logs" ON safety_audit_logs;
 CREATE POLICY "Admins can view all audit logs" ON safety_audit_logs
     FOR ALL USING (
         EXISTS (
@@ -161,6 +167,7 @@ CREATE INDEX IF NOT EXISTS idx_restricted_areas_source
     ON restricted_areas(source);
 
 -- Trigger for updated_at
+DROP TRIGGER IF EXISTS update_restricted_areas_updated_at ON restricted_areas;
 CREATE TRIGGER update_restricted_areas_updated_at
     BEFORE UPDATE ON restricted_areas
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
@@ -169,10 +176,12 @@ CREATE TRIGGER update_restricted_areas_updated_at
 ALTER TABLE restricted_areas ENABLE ROW LEVEL SECURITY;
 
 -- Everyone can read restricted areas (public safety data)
+DROP POLICY IF EXISTS "Anyone can read restricted areas" ON restricted_areas;
 CREATE POLICY "Anyone can read restricted areas" ON restricted_areas
     FOR SELECT USING (true);
 
 -- Only admins can modify restricted areas
+DROP POLICY IF EXISTS "Admins can manage restricted areas" ON restricted_areas;
 CREATE POLICY "Admins can manage restricted areas" ON restricted_areas
     FOR ALL USING (
         EXISTS (

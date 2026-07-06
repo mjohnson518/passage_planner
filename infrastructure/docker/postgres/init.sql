@@ -1,10 +1,9 @@
 -- Comprehensive schema initialization for Helmwise passage planner
 -- Generated from passage-planner-tech-spec.md
 
--- Extensions ----------------------------------------------------------------
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
-CREATE EXTENSION IF NOT EXISTS "postgis";
-CREATE EXTENSION IF NOT EXISTS "pg_cron";
+-- Extensions and the auth stub are provisioned by 00_extensions.sql and
+-- 01_auth_stub.sql (which run first). On Supabase these are supplied by the
+-- platform; this file assumes uuid-ossp/postgis and an `auth` schema exist.
 
 -- Utility functions ---------------------------------------------------------
 CREATE OR REPLACE FUNCTION update_updated_at()
@@ -325,6 +324,13 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-SELECT cron.schedule('reset-monthly-usage', '0 0 1 * *', 'SELECT reset_monthly_usage();');
+-- Schedule the monthly reset only when pg_cron is actually available (it is on
+-- Supabase, but not in the local postgis image — see 00_extensions.sql).
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
+    PERFORM cron.schedule('reset-monthly-usage', '0 0 1 * *', 'SELECT reset_monthly_usage();');
+  END IF;
+END $$;
 
 
