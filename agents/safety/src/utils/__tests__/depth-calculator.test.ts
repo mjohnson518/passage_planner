@@ -331,13 +331,14 @@ describe('DepthCalculator - GROUNDING PREVENTION - SAFETY CRITICAL', () => {
       expect(advancedMargin).toBe(2.0);
     });
 
-    it('should allow slightly reduced margins for professional crew', () => {
+    it('should never reduce margins below the mandated minimum for professional crew', () => {
       const baseClearance = 2.0;
 
       const professionalMargin = calculator.adjustForCrewExperience(baseClearance, 'professional');
-      
-      // Professional can use 10% less
-      expect(professionalMargin).toBe(1.8); // 2 * 0.9 = 1.8ft
+
+      // SAFETY: the 20%/2ft under-keel clearance is a non-negotiable floor.
+      // Experience may only widen the margin, never narrow it below the minimum.
+      expect(professionalMargin).toBe(2.0); // 2 * 1.0 = 2.0ft
     });
 
     it('should adjust grounding risk based on crew experience', () => {

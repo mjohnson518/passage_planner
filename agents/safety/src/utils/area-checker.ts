@@ -23,6 +23,23 @@ export function initializeAreaCheckerDatabase(pool: Pool): void {
   dbPool = pool;
 }
 
+/**
+ * Resolve a database pool for loading restricted areas.
+ *
+ * SAFETY: previously initializeAreaCheckerDatabase() had no production caller,
+ * so the database-backed restricted areas (military zones, sanctuaries added
+ * or deactivated via the DB) were NEVER consulted — only the hardcoded
+ * defaults. This lazy fallback mirrors HazardQueryService.getPool(): if no
+ * pool was injected but DATABASE_URL is set, connect on demand so DB-managed
+ * areas actually reach the safety checks.
+ */
+function getPool(): Pool | null {
+  if (dbPool) return dbPool;
+  if (!process.env.DATABASE_URL) return null;
+  dbPool = new Pool({ connectionString: process.env.DATABASE_URL });
+  return dbPool;
+}
+
 export class AreaChecker {
   private restrictedAreas: RestrictedArea[] = [];
   private lastDatabaseRefresh: Date | null = null;
@@ -395,12 +412,13 @@ export class AreaChecker {
    * Merges database areas with default fallback areas
    */
   async refreshFromDatabase(): Promise<void> {
-    if (!dbPool) {
+    const pool = getPool();
+    if (!pool) {
       return; // No database configured, use defaults only
     }
 
     try {
-      const result = await dbPool.query(
+      const result = await pool.query(
         `SELECT
           id, name, type, description, restrictions, active,
           bounds_north, bounds_south, bounds_east, bounds_west,
@@ -410,28 +428,47 @@ export class AreaChecker {
         WHERE active = true`
       );
 
-      const dbAreas: RestrictedArea[] = result.rows.map((row) => ({
-        id: row.id,
-        name: row.name,
-        type: row.type,
-        bounds: row.bounds_north != null ? {
-          north: row.bounds_north,
-          south: row.bounds_south,
-          east: row.bounds_east,
-          west: row.bounds_west,
-        } : undefined,
-        polygon: row.polygon ? JSON.parse(row.polygon) : undefined,
-        description: row.description,
-        restrictions: row.restrictions || [],
-        active: row.active,
-        schedule: row.schedule_start ? {
-          start: row.schedule_start,
-          end: row.schedule_end,
-          recurring: row.schedule_recurring,
-        } : undefined,
-        authority: row.authority,
-        penalty: row.penalty,
-      }));
+      // SAFETY: map each row defensively. One malformed row (e.g. bad polygon
+      // JSON) must NOT discard every DB-managed area — that would silently drop
+      // military zones / sanctuaries from safety checks. Skip the bad row only.
+      const dbAreas: RestrictedArea[] = [];
+      for (const row of result.rows) {
+        try {
+          dbAreas.push({
+            id: row.id,
+            name: row.name,
+            type: row.type,
+            bounds: row.bounds_north != null ? {
+              north: row.bounds_north,
+              south: row.bounds_south,
+              east: row.bounds_east,
+              west: row.bounds_west,
+            } : undefined,
+            // node-postgres returns JSONB already parsed (object); older/text
+            // columns may arrive as a string. Handle both, never JSON.parse an
+            // already-parsed object (which throws on "[object Object]").
+            polygon:
+              typeof row.polygon === 'string'
+                ? JSON.parse(row.polygon)
+                : row.polygon ?? undefined,
+            description: row.description,
+            restrictions: row.restrictions || [],
+            active: row.active,
+            schedule: row.schedule_start ? {
+              start: row.schedule_start,
+              end: row.schedule_end,
+              recurring: row.schedule_recurring,
+            } : undefined,
+            authority: row.authority,
+            penalty: row.penalty,
+          });
+        } catch (rowError) {
+          console.error(
+            `Skipping malformed restricted_area row (id=${row?.id}):`,
+            rowError
+          );
+        }
+      }
 
       // Merge database areas with defaults (database takes precedence by ID)
       const defaultAreas = this.restrictedAreas.filter(
@@ -447,10 +484,12 @@ export class AreaChecker {
   }
 
   /**
-   * Ensure areas are fresh, refresh if needed
+   * Ensure areas are fresh, refresh if needed.
+   * Public so the SafetyAgent hot path (checkRoute/checkWaypoint callers) can
+   * trigger the 5-minute refresh before consulting restricted areas.
    */
-  private async ensureFreshData(): Promise<void> {
-    if (!dbPool) return;
+  async ensureFreshData(): Promise<void> {
+    if (!getPool()) return;
 
     const shouldRefresh =
       !this.lastDatabaseRefresh ||
@@ -685,15 +724,43 @@ export class AreaChecker {
   }
 
   /**
-   * Check if two bounds rectangles overlap
+   * Check if two bounds rectangles overlap.
+   * Handles antimeridian-crossing rectangles (west > east) by splitting them
+   * into [west, 180] and [-180, east] spans before testing — consistent with
+   * isPointInBounds, so Bering Sea / Pacific zones stored with west=170,
+   * east=-170 are not treated as empty rectangles and silently missed.
    */
   private boundsOverlap(a: GeographicBounds, b: GeographicBounds): boolean {
-    return !(
-      a.east < b.west ||
-      a.west > b.east ||
-      a.north < b.south ||
-      a.south > b.north
-    );
+    // Latitude never wraps
+    if (a.north < b.south || a.south > b.north) {
+      return false;
+    }
+
+    for (const spanA of this.splitLonSpan(a)) {
+      for (const spanB of this.splitLonSpan(b)) {
+        if (!(spanA.east < spanB.west || spanA.west > spanB.east)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Split a bounds rectangle's longitude range into one or two non-wrapping
+   * [west, east] spans. An antimeridian-crossing rectangle (west > east)
+   * becomes [west, 180] and [-180, east].
+   */
+  private splitLonSpan(
+    bounds: GeographicBounds
+  ): Array<{ west: number; east: number }> {
+    if (bounds.west > bounds.east) {
+      return [
+        { west: bounds.west, east: 180 },
+        { west: -180, east: bounds.east },
+      ];
+    }
+    return [{ west: bounds.west, east: bounds.east }];
   }
 
   /**
@@ -762,21 +829,27 @@ export class AreaChecker {
       return 0; // Inside the area
     }
 
-    // Calculate distance to nearest edge
-    const latDist = Math.min(
-      Math.abs(point.latitude - bounds.north),
-      Math.abs(point.latitude - bounds.south)
+    // Per-axis signed distance OUTSIDE the box: an axis whose coordinate falls
+    // within the box's range contributes 0; only the axes the point is outside
+    // on contribute. Combining with min() (the old bug) let a point due north
+    // of a box but longitudinally near its east edge report a tiny "distance to
+    // area" and mis-order nearest-area results. Combine with sqrt instead.
+    const dLatDeg = Math.max(
+      0,
+      bounds.south - point.latitude,
+      point.latitude - bounds.north
     );
-    const lonDist = Math.min(
-      Math.abs(point.longitude - bounds.east),
-      Math.abs(point.longitude - bounds.west)
+    const dLonDeg = Math.max(
+      0,
+      bounds.west - point.longitude,
+      point.longitude - bounds.east
     );
 
-    // Convert to nautical miles (very approximate)
-    const latNm = latDist * 60;
-    const lonNm = lonDist * 60 * Math.cos(point.latitude * Math.PI / 180);
+    // Convert to nautical miles (approximate); scale longitude by cos(lat)
+    const latNm = dLatDeg * 60;
+    const lonNm = dLonDeg * 60 * Math.cos(point.latitude * Math.PI / 180);
 
-    return Math.min(latNm, lonNm);
+    return Math.sqrt(latNm * latNm + lonNm * lonNm);
   }
 
   /**

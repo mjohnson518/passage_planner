@@ -114,11 +114,15 @@ export class DepthCalculator {
     baseClearance: number,
     experienceLevel: 'novice' | 'intermediate' | 'advanced' | 'professional'
   ): number {
+    // SAFETY: The 20%/2ft under-keel clearance is a non-negotiable floor.
+    // Crew experience may only WIDEN the margin, never narrow it — so the
+    // professional multiplier is clamped to 1.0 (was 0.9, which pushed
+    // clearance below the mandated minimum).
     const multipliers = {
       novice: 1.5, // 50% more clearance
       intermediate: 1.2, // 20% more clearance
       advanced: 1.0, // Standard clearance
-      professional: 0.9, // Professionals can use slightly less
+      professional: 1.0, // Never below the mandated minimum clearance
     };
 
     return baseClearance * multipliers[experienceLevel];

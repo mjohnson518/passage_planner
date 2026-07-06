@@ -1,3 +1,19 @@
+/**
+ * @deprecated LEGACY / QUARANTINED — DO NOT USE IN NEW CODE.
+ *
+ * This is a duplicate RouteAgent built on the legacy Redis-based
+ * `agents/base/BaseAgent.ts` (constructor takes `(config, redisUrl)`), not the
+ * production route agent at `agents/route/src/index.ts` (which the
+ * orchestrator actually instantiates via SimpleOrchestrator). It uses simple
+ * linear lat/lon interpolation and turf, not the RoutingEngine's validated
+ * great-circle/true-rhumb-line math. Its only non-test importer is the dead
+ * `orchestrator/src/Orchestrator.ts` (not used by the production entry point,
+ * which uses SimpleOrchestrator). Retained only so that legacy file and its
+ * unit tests (`__tests__/route-unit.test.ts`, `__tests__/route-detour.test.ts`)
+ * still compile. Delete together with `agents/base/BaseAgent.ts` and
+ * `orchestrator/src/Orchestrator.ts` in a follow-up spanning the orchestrator
+ * bucket.
+ */
 import { BaseAgent } from '../../base/BaseAgent';
 import { Tool } from '@modelcontextprotocol/sdk/types.js';
 import * as turf from '@turf/turf';

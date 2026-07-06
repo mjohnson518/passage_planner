@@ -73,6 +73,12 @@ export class RouteAgent extends BaseAgent {
                   enum: ["great_circle", "rhumb_line", "optimal"],
                   default: "optimal",
                 },
+                departureTime: {
+                  type: "string",
+                  format: "date-time",
+                  description:
+                    "Planned departure time (ISO 8601). ETAs are computed from this; defaults to now.",
+                },
               },
               required: ["startLat", "startLon", "endLat", "endLon"],
             },
@@ -161,10 +167,24 @@ export class RouteAgent extends BaseAgent {
       endLon,
       speed = 5,
       routeType = "optimal",
+      departureTime,
     } = args;
 
-    // Check cache first
-    const cacheKey = `route:${startLat.toFixed(2)}:${startLon.toFixed(2)}:${endLat.toFixed(2)}:${endLon.toFixed(2)}:${routeType}`;
+    // Departure time drives per-waypoint ETAs; default to now if not supplied.
+    const departure =
+      departureTime !== undefined ? new Date(departureTime) : new Date();
+    if (Number.isNaN(departure.getTime())) {
+      throw new Error(`Invalid departureTime: ${departureTime}`);
+    }
+
+    // Cache key MUST include speed and the departure hour: duration and ETAs
+    // are baked into the cached Route, so a different speed or departure time
+    // must not return a stale plan. Bucket departure to the hour so identical
+    // back-to-back requests still share a cache entry.
+    const departureBucket = new Date(
+      Math.floor(departure.getTime() / 3600000) * 3600000,
+    ).toISOString();
+    const cacheKey = `route:${startLat.toFixed(2)}:${startLon.toFixed(2)}:${endLat.toFixed(2)}:${endLon.toFixed(2)}:${routeType}:${speed}:${departureBucket}`;
     const cached = await this.cache.get<Route>(cacheKey);
     if (cached) {
       this.logger.debug("Returning cached route");
@@ -183,14 +203,29 @@ export class RouteAgent extends BaseAgent {
 
       switch (routeType) {
         case "great_circle":
-          route = this.routingEngine.calculateGreatCircle(start, end, speed);
+          route = this.routingEngine.calculateGreatCircle(
+            start,
+            end,
+            speed,
+            departure,
+          );
           break;
         case "rhumb_line":
-          route = this.routingEngine.calculateRhumbLine(start, end, speed);
+          route = this.routingEngine.calculateRhumbLine(
+            start,
+            end,
+            speed,
+            departure,
+          );
           break;
         case "optimal":
         default:
-          route = this.routingEngine.calculateOptimalRoute(start, end, speed);
+          route = this.routingEngine.calculateOptimalRoute(
+            start,
+            end,
+            speed,
+            departure,
+          );
           break;
       }
 
@@ -400,20 +435,40 @@ ${waypointList}`,
 
   /**
    * Public method to call tools directly (for orchestrator)
+   *
+   * SAFETY: the per-tool methods format failures as an `isError` MCP envelope
+   * for the stdio transport. When invoked in-process by the orchestrator that
+   * envelope would otherwise flow downstream as a "successful" result, so the
+   * orchestrator's route fallback (waypoints + fallback distance) never fires
+   * and the mariner sees an error string where a route should be. Convert the
+   * envelope back into a thrown error here so the fallback activates.
    */
   public async callTool(toolName: string, args: any): Promise<any> {
+    let result: any;
     switch (toolName) {
       case "calculate_route":
-        return await this.calculateRoute(args);
+        result = await this.calculateRoute(args);
+        break;
       case "calculate_distance":
-        return await this.calculateDistance(args);
+        result = await this.calculateDistance(args);
+        break;
       case "optimize_waypoints":
-        return await this.optimizeWaypoints(args);
+        result = await this.optimizeWaypoints(args);
+        break;
       case "health":
         return await this.checkHealth();
       default:
         throw new Error(`Unknown tool: ${toolName}`);
     }
+
+    if (result && result.isError) {
+      const message =
+        result.content?.find((c: any) => c.type === "text")?.text ||
+        `Route tool ${toolName} failed`;
+      throw new Error(message);
+    }
+
+    return result;
   }
 }
 

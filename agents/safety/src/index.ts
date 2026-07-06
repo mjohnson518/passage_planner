@@ -1,5 +1,10 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  Tool,
+  ListToolsRequestSchema,
+  CallToolRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
 import { Logger } from "pino";
 import pino from "pino";
 import axios from "axios";
@@ -24,6 +29,8 @@ import {
   TidalData,
   CacheManager,
   loggerRedactOptions,
+  GlobalWeatherService,
+  isNOAACoverage,
 } from "@passage-planner/shared";
 
 export class SafetyAgent {
@@ -41,6 +48,7 @@ export class SafetyAgent {
   private navigationWarningsService: NOAANavigationWarningsService;
   private tidalService: NOAATidalService;
   private hazardQueryService: HazardQueryService;
+  private weatherService: GlobalWeatherService;
 
   constructor() {
     this.logger = pino({
@@ -91,10 +99,27 @@ export class SafetyAgent {
     // Lazy DB connection — degrades soft if DATABASE_URL is unset (e.g. unit tests).
     this.hazardQueryService = new HazardQueryService(this.logger);
 
+    // Real marine weather (NOAA inside US coverage, Open-Meteo elsewhere).
+    // Used by check_weather_hazards — no fabricated conditions.
+    const weatherCache = new CacheManager(this.logger);
+    this.weatherService = new GlobalWeatherService(weatherCache, this.logger);
+
     this.setupTools();
   }
 
   async initialize(): Promise<void> {
+    // SAFETY: load database-managed restricted areas (military zones,
+    // sanctuaries added/deactivated via the DB) at startup. AreaChecker lazily
+    // connects from DATABASE_URL when no pool was injected, so this is a no-op
+    // (defaults only) in environments without a database (e.g. unit tests).
+    try {
+      await this.areaChecker.initialize();
+    } catch (error) {
+      this.logger.error(
+        { error },
+        "Failed to load restricted areas from database — continuing with defaults",
+      );
+    }
     this.logger.info("Safety Agent initialized");
   }
 
@@ -415,8 +440,27 @@ export class SafetyAgent {
   }
 
   private setupTools() {
-    // Register tools with MCP server - tools will be accessed via getTools() by tests
-    // MCP server handlers would be set up here in production
+    // Register MCP handlers so this agent can also run as a standalone stdio
+    // MCP server (see the require.main block at the bottom of this file). In
+    // the production orchestrator the agent is invoked in-process via
+    // callTool()/handleToolCall(); both paths share the same tool surface.
+    this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: this.getTools(),
+    }));
+
+    this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      const { name, arguments: args } = request.params;
+      return this.handleToolCall(name, args ?? {});
+    });
+  }
+
+  /**
+   * Connect the MCP server to a stdio transport (standalone server mode).
+   */
+  async connectStdio(): Promise<void> {
+    const transport = new StdioServerTransport();
+    await this.server.connect(transport);
+    this.logger.info("Safety Agent MCP server connected via stdio");
   }
 
   /**
@@ -584,7 +628,10 @@ export class SafetyAgent {
     // depth lookups. Awaited before scoring.
     const piracyHitsPromise = this.hazardQueryService.piracyAlongRoute(route);
 
-    // Check for restricted areas along the route
+    // Check for restricted areas along the route.
+    // SAFETY: refresh DB-managed areas on the hot path so the 5-minute cache
+    // actually re-runs and newly added/deactivated zones are reflected.
+    await this.areaChecker.ensureFreshData();
     const restrictedAreaConflicts = this.areaChecker.checkRoute(route);
 
     for (const [areaId, area] of restrictedAreaConflicts) {
@@ -713,9 +760,31 @@ export class SafetyAgent {
           );
         }
       } catch (error) {
+        // SAFETY: never suppress a failed depth check. If bathymetry or the
+        // tidal lookup throws, this point received NO depth analysis — surface
+        // that loudly so the route can't score "Excellent" over unverified
+        // water, and audit-log the gap for incident investigation.
         this.logger.warn(
-          { error, point },
-          "Depth calculation failed for point",
+          { error, point, requestId },
+          "SAFETY WARNING: Depth calculation failed for point — surfacing data_unavailable",
+        );
+        warnings.push({
+          id: uuidv4(),
+          type: "data_unavailable",
+          location: point,
+          description:
+            "Unable to verify depth at this point (bathymetry or tidal lookup failed). " +
+            "Exercise extreme caution and confirm soundings against paper/ENC charts.",
+          severity: "warning",
+          issued: new Date().toISOString(),
+          source: "BathymetryService",
+        });
+        this.auditLogger.logDataSource(
+          requestId,
+          "bathymetry",
+          "depth_check_failed",
+          "unknown",
+          point,
         );
       }
     };
@@ -916,8 +985,32 @@ export class SafetyAgent {
     if (!bounds) {
       throw new Error("Bounds are required");
     }
-    if (!bounds.north || !bounds.south || !bounds.east || !bounds.west) {
+    // SAFETY: explicit numeric checks — 0 is a valid coordinate (equator /
+    // prime meridian), so a falsy `!bounds.west` test wrongly rejects e.g.
+    // English Channel boxes spanning 0° longitude.
+    if (
+      typeof bounds.north !== "number" ||
+      typeof bounds.south !== "number" ||
+      typeof bounds.east !== "number" ||
+      typeof bounds.west !== "number"
+    ) {
       throw new Error("Bounds must include north, south, east, and west");
+    }
+    if (
+      bounds.north < -90 ||
+      bounds.north > 90 ||
+      bounds.south < -90 ||
+      bounds.south > 90
+    ) {
+      throw new Error("Bounds latitudes must be between -90 and 90");
+    }
+    if (
+      bounds.east < -180 ||
+      bounds.east > 180 ||
+      bounds.west < -180 ||
+      bounds.west > 180
+    ) {
+      throw new Error("Bounds longitudes must be between -180 and 180");
     }
     if (bounds.north < bounds.south) {
       throw new Error("North latitude must be greater than south latitude");
@@ -1026,12 +1119,66 @@ export class SafetyAgent {
       );
     }
 
-    // Determine country from coordinates if not provided
-    const detectedCountry = country || "US";
+    // SAFETY / TRANSPARENCY: we only hold vetted contact data for US waters.
+    // We must NOT hand a mariner in the Mediterranean or Pacific a US Coast
+    // Guard number and a fabricated hospital as if they were local. Only treat
+    // the request as US-serviceable when the caller explicitly says so, or the
+    // coordinates fall inside US (NOAA) coverage with no conflicting country.
+    const explicitlyUS = country ? country.toUpperCase() === "US" : false;
+    const inUSWaters = isNOAACoverage(lat, lon);
+    const treatAsUS = explicitlyUS || (!country && inUSWaters);
+
+    if (!treatAsUS) {
+      // Honest degradation for regions we do not have verified contacts for.
+      const genericContacts = {
+        location: { latitude: lat, longitude: lon },
+        country: country || "unknown",
+        coverage: "unsupported_region",
+        notice:
+          "Helmwise does not hold verified emergency-contact data for this region. " +
+          "Use the universal maritime distress channels below and obtain local " +
+          "MRCC / rescue coordination centre details before departure.",
+        emergency: {
+          distress: {
+            name: "International maritime distress",
+            vhf: "Channel 16 (156.8 MHz) — voice MAYDAY",
+            dsc: "VHF Channel 70 (DSC distress alert)",
+            epirb: "Activate 406 MHz EPIRB/PLB if registered",
+            phone: "112 (EU) — request Coastguard / Maritime Rescue",
+          },
+          searchAndRescue: {
+            name: "Local MRCC (Maritime Rescue Coordination Centre)",
+            contact:
+              "Contact via VHF Ch 16 / DSC Ch 70, or the national emergency number for the coastal state.",
+          },
+        },
+        medical: {
+          medicalAdvice: {
+            service: "Telemedical Maritime Assistance (TMAS) via local MRCC",
+            contact:
+              "Request medical advice / medevac through the nearest MRCC on VHF Ch 16.",
+          },
+        },
+      };
+
+      this.logger.warn(
+        { lat, lon, country: country || null },
+        "Emergency contacts requested for unsupported region — returning generic distress guidance",
+      );
+      return {
+        content: [
+          { type: "text", text: JSON.stringify(genericContacts, null, 2) },
+        ],
+      };
+    }
 
     const contacts = {
       location: { latitude: lat, longitude: lon },
-      country: detectedCountry,
+      country: "US",
+      coverage: "us_generic",
+      notice:
+        "US-generic contacts. Confirm the nearest USCG Sector and the nearest " +
+        "medical facility with helicopter capability via VHF Ch 16 for your exact position.",
       emergency: {
         coastGuard: {
           name: "US Coast Guard",
@@ -1068,11 +1215,14 @@ export class SafetyAgent {
           service: "USCG Medical Advisory",
           contact: "Via Coast Guard on Channel 16",
         },
+        // NOTE: nearest-hospital lookup is not yet wired to a facility
+        // dataset. Do NOT fabricate a name/phone/distance — direct the mariner
+        // to obtain it from the Coast Guard for their actual position.
         nearestHospital: {
-          name: "Coastal Regional Medical Center",
-          distance: "15.3 nm",
-          phone: "+1-555-0199",
-          helicopterCapable: true,
+          status: "unavailable",
+          guidance:
+            "Nearest medical facility not determined. Request the nearest hospital " +
+            "with helicopter medevac capability from USCG on VHF Channel 16.",
         },
       },
       weather: {
@@ -1094,10 +1244,7 @@ export class SafetyAgent {
       },
     };
 
-    this.logger.info(
-      { lat, lon, country: detectedCountry },
-      "Emergency contacts retrieved",
-    );
+    this.logger.info({ lat, lon, country: "US" }, "Emergency contacts retrieved");
     return {
       content: [{ type: "text", text: JSON.stringify(contacts, null, 2) }],
     };
@@ -1258,57 +1405,151 @@ export class SafetyAgent {
       );
     }
 
-    // Mock weather hazard analysis
+    // SAFETY / TRANSPARENCY: never fabricate weather. Fetch a real marine
+    // forecast; on failure degrade honestly (no invented hazards) so the
+    // mariner knows weather could not be assessed.
+    let forecast;
+    try {
+      forecast = await this.weatherService.getMarineForecast(
+        latitude,
+        longitude,
+      );
+    } catch (error) {
+      this.logger.error(
+        { error, latitude, longitude },
+        "SAFETY WARNING: marine weather unavailable for hazard check",
+      );
+      const unavailable = {
+        location: { latitude, longitude },
+        timeRange: time_range || null,
+        dataAvailable: false,
+        hazardsDetected: [],
+        warnings: [
+          {
+            type: "weather_data_unavailable",
+            severity: "warning",
+            description:
+              "Unable to retrieve marine weather for this location. Weather hazards " +
+              "could NOT be assessed. Obtain an independent forecast (NOAA/Open-Meteo/local " +
+              "met office) before departure.",
+          },
+        ],
+      };
+      return {
+        content: [{ type: "text", text: JSON.stringify(unavailable, null, 2) }],
+      };
+    }
+
+    // SAFETY: reject stale data. A forecast issued more than an hour ago is
+    // not trustworthy for a hazard decision — flag it rather than use silently.
+    const ageMs = Date.now() - new Date(forecast.issuedAt).getTime();
+    const stale = ageMs > 60 * 60 * 1000;
+
+    // Worst-case aggregation (Math.max) across every forecast sample.
+    const windKts = forecast.windData ?? [];
+    const gustKts = windKts.map((w) => w.gusts).filter((v) => Number.isFinite(v));
+    const speedKts = windKts.map((w) => w.speed).filter((v) => Number.isFinite(v));
+    const maxWindKt = speedKts.length ? Math.max(...speedKts) : null;
+    const maxGustKt = gustKts.length ? Math.max(...gustKts) : null;
+
+    // Wave data is in metres — convert to feet, worst-case max.
+    const waveMeters = (forecast.waveHeight ?? [])
+      .map((w) => w.height)
+      .filter((v) => Number.isFinite(v));
+    const maxWaveFt = waveMeters.length ? Math.max(...waveMeters) * 3.28084 : null;
+
+    // Visibility in nm — worst-case (minimum).
+    const visNm = (forecast.visibility ?? [])
+      .map((v) => v.distance)
+      .filter((v) => Number.isFinite(v));
+    const minVisNm = visNm.length ? Math.min(...visNm) : null;
+
     const hazards: any = {
       location: { latitude, longitude },
       timeRange: time_range || {
-        start: new Date().toISOString(),
-        end: new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString(),
+        start: new Date(forecast.issuedAt).toISOString(),
+        end: new Date(
+          new Date(forecast.issuedAt).getTime() + 48 * 60 * 60 * 1000,
+        ).toISOString(),
       },
+      dataAvailable: true,
+      source: forecast.dataWarnings ?? [],
+      issuedAt: new Date(forecast.issuedAt).toISOString(),
+      stale,
       hazardsDetected: [],
+      warnings: [] as any[],
       marine: {
-        windSpeed: { max: 25, average: 15, unit: "knots" },
-        waveHeight: { max: 8, average: 4, unit: "feet" },
-        visibility: { min: 3, unit: "nm" },
+        windSpeed:
+          maxWindKt === null && maxGustKt === null
+            ? { available: false, unit: "knots" }
+            : { max: maxWindKt, maxGust: maxGustKt, unit: "knots" },
+        waveHeight:
+          maxWaveFt === null
+            ? { available: false, unit: "feet" }
+            : { max: Number(maxWaveFt.toFixed(1)), unit: "feet" },
+        visibility:
+          minVisNm === null
+            ? { available: false, unit: "nm" }
+            : { min: minVisNm, unit: "nm" },
       },
     };
 
-    // Check for various weather hazards
-    if (hazards.marine.windSpeed.max > 30) {
-      hazards.hazardsDetected.push({
-        type: "gale_warning",
-        severity: "high",
-        description: "Gale force winds expected",
-        timing: "12-24 hours",
+    if (stale) {
+      hazards.warnings.push({
+        type: "stale_weather_data",
+        severity: "warning",
+        description: `Forecast is ${Math.round(ageMs / 60000)} min old (issued ${new Date(
+          forecast.issuedAt,
+        ).toISOString()}). Re-fetch before relying on it.`,
       });
     }
 
-    if (hazards.marine.windSpeed.max > 20) {
+    // Surface the provider's own issued warnings (gale/storm/fog/etc.) verbatim.
+    for (const w of forecast.warnings ?? []) {
       hazards.hazardsDetected.push({
-        type: "small_craft_advisory",
-        severity: "moderate",
-        description: "Small craft should exercise caution",
-        timing: "Next 24 hours",
+        type: w.type,
+        severity:
+          w.severity === "extreme" || w.severity === "severe"
+            ? "high"
+            : w.severity === "moderate"
+              ? "moderate"
+              : "advisory",
+        description: w.headline || w.description,
+        timing: w.onset ? new Date(w.onset).toISOString() : undefined,
+        source: "forecast_provider",
       });
     }
 
-    if (hazards.marine.visibility.min < 1) {
+    // Derive threshold-based hazards from the REAL worst-case values.
+    if (maxWindKt !== null || maxGustKt !== null) {
+      const worstWind = Math.max(maxWindKt ?? 0, maxGustKt ?? 0);
+      if (worstWind >= 34) {
+        hazards.hazardsDetected.push({
+          type: "gale_warning",
+          severity: "high",
+          description: `Gale-force winds up to ${worstWind.toFixed(0)}kt`,
+        });
+      } else if (worstWind >= 21) {
+        hazards.hazardsDetected.push({
+          type: "small_craft_advisory",
+          severity: "moderate",
+          description: `Winds up to ${worstWind.toFixed(0)}kt — small craft should exercise caution`,
+        });
+      }
+    } else {
+      hazards.warnings.push({
+        type: "wind_data_unavailable",
+        severity: "warning",
+        description:
+          "Wind data unavailable in forecast — assess wind independently.",
+      });
+    }
+
+    if (minVisNm !== null && minVisNm < 1) {
       hazards.hazardsDetected.push({
         type: "fog",
         severity: "moderate",
-        description: "Dense fog possible",
-        timing: "Early morning hours",
-      });
-    }
-
-    // Add thunderstorm risk (mock)
-    if (Math.random() > 0.7) {
-      hazards.hazardsDetected.push({
-        type: "thunderstorms",
-        severity: "high",
-        description: "Thunderstorms possible with dangerous lightning",
-        timing: "Afternoon hours",
-        action: "Seek shelter, avoid being highest point",
+        description: `Reduced visibility (min ${minVisNm.toFixed(1)}nm)`,
       });
     }
 
@@ -1317,6 +1558,7 @@ export class SafetyAgent {
         lat: latitude,
         lon: longitude,
         hazards: hazards.hazardsDetected.length,
+        stale,
       },
       "Weather hazards checked",
     );
@@ -1477,8 +1719,26 @@ export class SafetyAgent {
     } = args;
 
     // Validate inputs
-    if (!location || !location.latitude || !location.longitude) {
+    // SAFETY: Use explicit null/undefined checks — !value is truthy for
+    // lat=0 (equator) or lon=0 (prime meridian), which are valid positions.
+    if (
+      !location ||
+      location.latitude === undefined ||
+      location.latitude === null ||
+      location.longitude === undefined ||
+      location.longitude === null
+    ) {
       throw new Error("Location with latitude and longitude is required");
+    }
+    if (location.latitude < -90 || location.latitude > 90) {
+      throw new Error(
+        `Invalid latitude: ${location.latitude}. Must be between -90 and 90`,
+      );
+    }
+    if (location.longitude < -180 || location.longitude > 180) {
+      throw new Error(
+        `Invalid longitude: ${location.longitude}. Must be between -180 and 180`,
+      );
     }
     if (charted_depth === undefined || charted_depth < 0) {
       throw new Error("Charted depth is required and must be non-negative");
@@ -1549,7 +1809,9 @@ export class SafetyAgent {
       throw new Error("Waypoints array is required and must not be empty");
     }
 
-    // Check route against restricted areas
+    // Check route against restricted areas.
+    // SAFETY: refresh DB-managed areas so newly added/deactivated zones apply.
+    await this.areaChecker.ensureFreshData();
     const conflicts = this.areaChecker.checkRoute(waypoints);
 
     const result = {
@@ -1737,6 +1999,7 @@ if (require.main === module) {
   const agent = new SafetyAgent();
   agent
     .initialize()
+    .then(() => agent.connectStdio())
     .then(() => {
       console.log("Safety Agent running...");
     })

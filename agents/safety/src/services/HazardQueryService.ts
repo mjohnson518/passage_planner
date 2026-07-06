@@ -96,6 +96,10 @@ export class HazardQueryService {
     const client = await pool.connect();
     try {
       // Per-query timeout so a slow DB cannot stall the whole plan.
+      // SET LOCAL only takes effect inside a transaction block — outside one
+      // PostgreSQL ignores it with a warning, so the timeout was never applied.
+      // Wrap the query in an explicit transaction so the cap is real.
+      await client.query("BEGIN");
       await client.query(`SET LOCAL statement_timeout = ${Number(timeoutMs)}`);
 
       const { rows } = await client.query(
@@ -104,6 +108,8 @@ export class HazardQueryService {
            FROM public.hazards_along_route($1::jsonb, $2::numeric, $3::timestamptz)`,
         [JSON.stringify(lineString), bufferNm, since.toISOString()],
       );
+
+      await client.query("COMMIT");
 
       return {
         hits: rows.map((r: any) => ({
@@ -125,6 +131,13 @@ export class HazardQueryService {
         degraded: false,
       };
     } catch (error) {
+      // Roll back so the timed-out/failed transaction doesn't leak into the
+      // pooled connection's next use.
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        /* connection already broken — release() below discards it */
+      }
       this.logger.error(
         { error, waypointCount: waypoints.length },
         "HazardQueryService: piracy query failed",

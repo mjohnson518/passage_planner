@@ -437,6 +437,25 @@ describe('SafetyAgent - Safety Critical Tests', () => {
   });
 
   describe('Weather Hazard Detection - SAFETY CRITICAL', () => {
+    // Stub the real marine weather provider with a controlled forecast so
+    // hazard derivation is deterministic and no network is hit. The agent
+    // must derive hazards from REAL forecast values — never fabricate them.
+    beforeEach(() => {
+      const now = new Date();
+      (safetyAgent as any).weatherService.getMarineForecast = jest
+        .fn<any>()
+        .mockResolvedValue({
+          location: { latitude: 42.3601, longitude: -71.0589 },
+          issuedAt: now,
+          periods: [],
+          warnings: [],
+          waveHeight: [{ time: now, height: 1.5, period: 7, direction: 180 }],
+          windData: [{ time: now, speed: 24, gusts: 30, direction: 200 }],
+          visibility: [{ time: now, distance: 4, conditions: 'clear' }],
+          dataWarnings: ['Source: NOAA'],
+        });
+    });
+
     it('should detect weather hazards for location', async () => {
       const result = await safetyAgent.handleToolCall('check_weather_hazards', {
         latitude: 42.3601,
@@ -444,15 +463,16 @@ describe('SafetyAgent - Safety Critical Tests', () => {
       });
 
       const hazards = JSON.parse(result.content[0].text);
-      
+
       expect(hazards).toHaveProperty('location');
       expect(hazards).toHaveProperty('timeRange');
       expect(hazards).toHaveProperty('hazardsDetected');
       expect(hazards).toHaveProperty('marine');
+      expect(hazards.dataAvailable).toBe(true);
       expect(Array.isArray(hazards.hazardsDetected)).toBe(true);
     });
 
-    it('should detect gale warnings for high wind speeds', async () => {
+    it('should report worst-case wind speed from real data', async () => {
       const result = await safetyAgent.handleToolCall('check_weather_hazards', {
         latitude: 42.3601,
         longitude: -71.0589
@@ -461,8 +481,8 @@ describe('SafetyAgent - Safety Critical Tests', () => {
       const hazards = JSON.parse(result.content[0].text);
       expect(hazards.marine).toHaveProperty('windSpeed');
       expect(hazards.marine.windSpeed).toHaveProperty('max');
-      expect(hazards.marine.windSpeed).toHaveProperty('average');
       expect(hazards.marine.windSpeed).toHaveProperty('unit');
+      expect(hazards.marine.windSpeed.max).toBe(24);
     });
 
     it('should detect small craft advisories', async () => {
@@ -472,12 +492,11 @@ describe('SafetyAgent - Safety Critical Tests', () => {
       });
 
       const hazards = JSON.parse(result.content[0].text);
-      if (hazards.marine.windSpeed.max > 20) {
-        const hasSmallCraftAdvisory = hazards.hazardsDetected.some(
-          (h: any) => h.type === 'small_craft_advisory'
-        );
-        expect(hasSmallCraftAdvisory).toBe(true);
-      }
+      // Worst-case gust 30kt >= 21kt threshold
+      const hasSmallCraftAdvisory = hazards.hazardsDetected.some(
+        (h: any) => h.type === 'small_craft_advisory'
+      );
+      expect(hasSmallCraftAdvisory).toBe(true);
     });
 
     it('should include wave height information', async () => {

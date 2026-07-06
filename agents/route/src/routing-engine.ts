@@ -45,7 +45,8 @@ export class RoutingEngine {
   calculateGreatCircle(
     start: LatLon,
     end: LatLon,
-    speed: number = 5 // knots
+    speed: number = 5, // knots
+    departureTime: Date = new Date()
   ): Route {
     // SAFETY: Validate inputs before calculating route
     this.validateInputs(start, end, speed);
@@ -127,17 +128,16 @@ export class RoutingEngine {
       }
     }
     
-    // Calculate ETAs based on speed
+    // Calculate ETAs based on speed and caller-supplied departure time
     const estimatedDuration = totalDistanceNm / speed; // hours
-    const departureTime = new Date();
-    
+
     waypoints.forEach(wp => {
       const hoursToWaypoint = wp.distance / speed;
       wp.eta = new Date(departureTime.getTime() + hoursToWaypoint * 3600000);
     });
-    
+
     this.logger.info(
-      { 
+      {
         totalDistance: totalDistanceNm.toFixed(1),
         waypoints: waypoints.length,
         duration: estimatedDuration.toFixed(1)
@@ -162,37 +162,31 @@ export class RoutingEngine {
   calculateRhumbLine(
     start: LatLon,
     end: LatLon,
-    speed: number = 5 // knots
+    speed: number = 5, // knots
+    departureTime: Date = new Date()
   ): Route {
     // SAFETY: Validate inputs before calculating route
     this.validateInputs(start, end, speed);
 
     this.logger.info({ start, end }, 'Calculating rhumb line route');
-    
-    // Calculate rhumb line distance and bearing
-    // Note: geolib doesn't have getRhumbLineDistance, so we calculate it
-    const distanceMeters = geolib.getPreciseDistance(
-      { latitude: start.lat, longitude: start.lon },
-      { latitude: end.lat, longitude: end.lon }
-    );
-    
-    const totalDistanceNm = distanceMeters / 1852;
-    
-    const bearing = geolib.getGreatCircleBearing(
-      { latitude: start.lat, longitude: start.lon },
-      { latitude: end.lat, longitude: end.lon }
-    );
-    
-    // For rhumb line, bearing is constant
+
+    // TRUE loxodrome (constant-bearing) distance and bearing.
+    // Unlike a geodesic, a rhumb line crosses every meridian at the same angle;
+    // it is longer than the great circle but simpler to steer. Computing it
+    // honestly is what makes the great-circle vs rhumb-line comparison in
+    // calculateOptimalRoute meaningful.
+    const { distanceNm: totalDistanceNm, bearing } = this.rhumbDistanceAndBearing(start, end);
+
+    // For rhumb line, bearing is constant along the whole track
     const waypointInterval = totalDistanceNm > 500 ? 100 : 50;
     const numWaypoints = Math.max(2, Math.ceil(totalDistanceNm / waypointInterval));
-    
+
     const waypoints: Waypoint[] = [];
-    
+
     for (let i = 0; i <= numWaypoints; i++) {
       const fraction = i / numWaypoints;
       const distanceToWaypoint = totalDistanceNm * fraction;
-      
+
       if (i === 0) {
         waypoints.push({
           lat: start.lat,
@@ -213,20 +207,15 @@ export class RoutingEngine {
           name: 'Arrival'
         });
       } else {
-        // Calculate intermediate point along rhumb line
-        const intermediatePoint = geolib.computeDestinationPoint(
-          { latitude: start.lat, longitude: start.lon },
-          distanceToWaypoint * 1852, // Convert nm back to meters
-          bearing
-        );
+        // Intermediate point along the loxodrome (constant bearing from start)
+        const intermediatePoint = this.rhumbDestination(start, bearing, distanceToWaypoint);
 
         const lastWp = waypoints[waypoints.length - 1];
-        const intermediateLatLon = { lat: intermediatePoint.latitude, lon: intermediatePoint.longitude };
-        const distFromPrev = this.calculateDistance(lastWp, intermediateLatLon);
+        const distFromPrev = this.calculateDistance(lastWp, intermediatePoint);
 
         waypoints.push({
-          lat: intermediatePoint.latitude,
-          lon: intermediatePoint.longitude,
+          lat: intermediatePoint.lat,
+          lon: intermediatePoint.lon,
           distance: distanceToWaypoint,
           distanceFromPrevious: distFromPrev,
           bearing: bearing, // Constant for rhumb line
@@ -234,18 +223,17 @@ export class RoutingEngine {
         });
       }
     }
-    
-    // Calculate ETAs
+
+    // Calculate ETAs from caller-supplied departure time
     const estimatedDuration = totalDistanceNm / speed;
-    const departureTime = new Date();
-    
+
     waypoints.forEach(wp => {
       const hoursToWaypoint = wp.distance / speed;
       wp.eta = new Date(departureTime.getTime() + hoursToWaypoint * 3600000);
     });
-    
+
     this.logger.info(
-      { 
+      {
         totalDistance: totalDistanceNm.toFixed(1),
         waypoints: waypoints.length,
         duration: estimatedDuration.toFixed(1),
@@ -253,7 +241,7 @@ export class RoutingEngine {
       },
       'Rhumb line route calculated'
     );
-    
+
     return {
       waypoints,
       totalDistance: totalDistanceNm,
@@ -262,16 +250,94 @@ export class RoutingEngine {
     };
   }
 
+  private static readonly EARTH_RADIUS_NM = 3440.065; // mean Earth radius in nautical miles
+
+  private toRad(deg: number): number {
+    return (deg * Math.PI) / 180;
+  }
+
+  private toDeg(rad: number): number {
+    return (rad * 180) / Math.PI;
+  }
+
+  /**
+   * TRUE rhumb-line (loxodrome) distance and constant bearing between two points.
+   * Uses Mercator-stretched latitude (isometric latitude) so the track crosses
+   * every meridian at the same angle. Returns distance in nautical miles and
+   * bearing in degrees (0-360, true).
+   */
+  private rhumbDistanceAndBearing(start: LatLon, end: LatLon): { distanceNm: number; bearing: number } {
+    const phi1 = this.toRad(start.lat);
+    const phi2 = this.toRad(end.lat);
+    const dPhi = phi2 - phi1;
+
+    let dLon = this.toRad(end.lon - start.lon);
+    // Take the shorter way round the antimeridian
+    if (Math.abs(dLon) > Math.PI) {
+      dLon = dLon > 0 ? dLon - 2 * Math.PI : dLon + 2 * Math.PI;
+    }
+
+    // Difference in Mercator-stretched (isometric) latitude
+    const dPsi = Math.log(
+      Math.tan(Math.PI / 4 + phi2 / 2) / Math.tan(Math.PI / 4 + phi1 / 2)
+    );
+
+    // East-west course component; guard against divide-by-zero near due E/W tracks
+    const q = Math.abs(dPsi) > 1e-12 ? dPhi / dPsi : Math.cos(phi1);
+
+    const angularDistance = Math.sqrt(dPhi * dPhi + q * q * dLon * dLon);
+    const distanceNm = angularDistance * RoutingEngine.EARTH_RADIUS_NM;
+
+    let bearing = this.toDeg(Math.atan2(dLon, dPsi));
+    bearing = (bearing + 360) % 360;
+
+    return { distanceNm, bearing };
+  }
+
+  /**
+   * Point reached by steering a constant bearing (loxodrome) for a given
+   * distance in nautical miles from a start point.
+   */
+  private rhumbDestination(start: LatLon, bearing: number, distanceNm: number): LatLon {
+    const delta = distanceNm / RoutingEngine.EARTH_RADIUS_NM; // angular distance
+    const theta = this.toRad(bearing);
+    const phi1 = this.toRad(start.lat);
+    const lambda1 = this.toRad(start.lon);
+
+    const dPhi = delta * Math.cos(theta);
+    let phi2 = phi1 + dPhi;
+
+    // Guard against passing over a pole
+    if (Math.abs(phi2) > Math.PI / 2) {
+      phi2 = phi2 > 0 ? Math.PI - phi2 : -Math.PI - phi2;
+    }
+
+    const dPsi = Math.log(
+      Math.tan(Math.PI / 4 + phi2 / 2) / Math.tan(Math.PI / 4 + phi1 / 2)
+    );
+    const q = Math.abs(dPsi) > 1e-12 ? dPhi / dPsi : Math.cos(phi1);
+
+    const dLambda = (delta * Math.sin(theta)) / q;
+    let lambda2 = lambda1 + dLambda;
+
+    // Normalise longitude to [-180, 180]
+    let lon = this.toDeg(lambda2);
+    lon = ((lon + 540) % 360) - 180;
+
+    return { lat: this.toDeg(phi2), lon };
+  }
+
   /**
    * Calculate optimal route (chooses between great circle and rhumb line)
    */
   calculateOptimalRoute(
     start: LatLon,
     end: LatLon,
-    speed: number = 5
+    speed: number = 5,
+    departureTime: Date = new Date()
   ): Route {
-    const gcRoute = this.calculateGreatCircle(start, end, speed);
-    const rlRoute = this.calculateRhumbLine(start, end, speed);
+    const gcRoute = this.calculateGreatCircle(start, end, speed, departureTime);
+    const rlRoute = this.calculateRhumbLine(start, end, speed, departureTime);
     
     // If difference is less than 5%, use rhumb line for simplicity
     const distanceDifference = Math.abs(gcRoute.totalDistance - rlRoute.totalDistance);

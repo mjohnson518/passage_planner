@@ -1,3 +1,16 @@
+/**
+ * @deprecated LEGACY / QUARANTINED — DO NOT USE IN NEW CODE.
+ *
+ * This is a Redis-based BaseAgent whose constructor signature
+ * `(config, redisUrl)` is INCOMPATIBLE with the production base class at
+ * `shared/src/agents/BaseAgent.ts` (which takes `(config, logger)`). Its only
+ * importer is the dead `orchestrator/src/Orchestrator.ts`; the production
+ * entry point (`orchestrator/src/index.ts`) uses SimpleOrchestrator and never
+ * touches this file. It is retained only so the legacy Orchestrator.ts + its
+ * unit tests still compile. It should be deleted together with
+ * `orchestrator/src/Orchestrator.ts` and the legacy `agents/route/src/RouteAgent.ts`
+ * in a follow-up that spans the orchestrator bucket.
+ */
 import { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { createHash } from 'crypto';
 import Redis from 'ioredis';

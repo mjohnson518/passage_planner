@@ -195,7 +195,11 @@ describe('SafetyAgent: getEmergencyContacts - EMERGENCY PREPAREDNESS', () => {
       expect(response.medical.poisonControl).toBeDefined();
       expect(response.medical.medicalAdvice).toBeDefined();
       expect(response.medical.nearestHospital).toBeDefined();
-      expect(response.medical.nearestHospital.helicopterCapable).toBeDefined();
+      // SAFETY: we must NOT fabricate a specific hospital. Until a facility
+      // dataset is wired, nearestHospital is marked unavailable with guidance
+      // to obtain it from the Coast Guard for the actual position.
+      expect(response.medical.nearestHospital.status).toBe('unavailable');
+      expect(response.medical.nearestHospital.guidance).toBeDefined();
     });
 
     it('should include weather information sources', async () => {

@@ -30,6 +30,23 @@ export function initializeAuditLoggerDatabase(pool: Pool): void {
   dbPool = pool;
 }
 
+/**
+ * Resolve a database pool for audit-log persistence.
+ *
+ * SAFETY: initializeAuditLoggerDatabase() had no production call site, so every
+ * safety decision lived only in a 1000-entry in-memory buffer lost on restart —
+ * violating "Never suppress safety errors — log to audit trail" and the
+ * incident-investigation compliance the file header promises. This lazy
+ * fallback (mirroring HazardQueryService.getPool) connects from DATABASE_URL on
+ * demand so safety_audit_logs is actually written even without explicit wiring.
+ */
+function getPool(): Pool | null {
+  if (dbPool) return dbPool;
+  if (!process.env.DATABASE_URL) return null;
+  dbPool = new Pool({ connectionString: process.env.DATABASE_URL });
+  return dbPool;
+}
+
 export class SafetyAuditLogger {
   private logger: Logger;
   private logs: SafetyAuditLog[] = []; // In-memory buffer for fast access
@@ -383,7 +400,7 @@ export class SafetyAuditLogger {
     }
 
     // Persist to database asynchronously (don't block the safety check)
-    if (dbPool) {
+    if (getPool()) {
       const writePromise = this.persistLogToDatabase(log);
       this.pendingWrites.push(writePromise);
 
@@ -402,12 +419,13 @@ export class SafetyAuditLogger {
    * Non-blocking to ensure safety checks aren't delayed
    */
   private async persistLogToDatabase(log: SafetyAuditLog): Promise<void> {
-    if (!dbPool) {
+    const pool = getPool();
+    if (!pool) {
       return;
     }
 
     try {
-      await dbPool.query(
+      await pool.query(
         `INSERT INTO safety_audit_logs (
           id, timestamp, user_id, request_id, action, details, result, metadata, created_at
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())`,
@@ -472,13 +490,14 @@ export class SafetyAuditLogger {
    * SAFETY CRITICAL: Used for incident investigation
    */
   async queryLogsByRequestId(requestId: string): Promise<SafetyAuditLog[]> {
-    if (!dbPool) {
+    const pool = getPool();
+    if (!pool) {
       // Fall back to in-memory logs
       return this.getLogsByRequestId(requestId);
     }
 
     try {
-      const result = await dbPool.query(
+      const result = await pool.query(
         `SELECT id, timestamp, user_id, request_id, action, details, result, metadata
          FROM safety_audit_logs
          WHERE request_id = $1
@@ -522,12 +541,13 @@ export class SafetyAuditLogger {
     endDate: Date,
     limit: number = 100,
   ): Promise<SafetyAuditLog[]> {
-    if (!dbPool) {
+    const pool = getPool();
+    if (!pool) {
       return this.getCriticalLogs(limit);
     }
 
     try {
-      const result = await dbPool.query(
+      const result = await pool.query(
         `SELECT id, timestamp, user_id, request_id, action, details, result, metadata
          FROM safety_audit_logs
          WHERE result = 'critical'
@@ -573,7 +593,8 @@ export class SafetyAuditLogger {
     endDate: Date,
     userId?: string,
   ): Promise<SafetyAuditLog[]> {
-    if (!dbPool) {
+    const pool = getPool();
+    if (!pool) {
       return this.logs.filter((log) => log.action === "override_applied");
     }
 
@@ -597,7 +618,7 @@ export class SafetyAuditLogger {
 
       query += ` ORDER BY timestamp DESC`;
 
-      const result = await dbPool.query(query, params);
+      const result = await pool.query(query, params);
 
       return result.rows.map((row) => ({
         id: row.id,

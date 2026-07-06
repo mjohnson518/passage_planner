@@ -114,27 +114,29 @@ describe("RouteAgent (index.ts)", () => {
       expect(findText(result)).toMatch(/Route Calculated/);
     });
 
-    it("returns an isError response on invalid latitude", async () => {
-      const result = (await agent.callTool("calculate_route", {
-        startLat: 999,
-        startLon: -71,
-        endLat: 43,
-        endLon: -70,
-      })) as ToolResult;
-      expect(result.isError).toBe(true);
-      expect(findText(result)).toMatch(/Unable to calculate route/);
-      expect(findText(result)).toMatch(/latitude/i);
+    // SAFETY: callTool() must THROW on failure (not return an isError
+    // envelope) so the orchestrator's route fallback actually activates. The
+    // isError envelope is reserved for the MCP stdio transport handler.
+    it("throws on invalid latitude via callTool", async () => {
+      await expect(
+        agent.callTool("calculate_route", {
+          startLat: 999,
+          startLon: -71,
+          endLat: 43,
+          endLon: -70,
+        }),
+      ).rejects.toThrow(/latitude/i);
     });
 
-    it("returns an isError response on invalid longitude", async () => {
-      const result = (await agent.callTool("calculate_route", {
-        startLat: 42,
-        startLon: 999,
-        endLat: 43,
-        endLon: -70,
-      })) as ToolResult;
-      expect(result.isError).toBe(true);
-      expect(findText(result)).toMatch(/longitude/i);
+    it("throws on invalid longitude via callTool", async () => {
+      await expect(
+        agent.callTool("calculate_route", {
+          startLat: 42,
+          startLon: 999,
+          endLat: 43,
+          endLon: -70,
+        }),
+      ).rejects.toThrow(/longitude/i);
     });
 
     it("caches routes and serves the cache-hit branch on repeat calls", async () => {
@@ -190,15 +192,15 @@ describe("RouteAgent (index.ts)", () => {
       expect(data!.rhumbLine).toBeGreaterThan(0);
     });
 
-    it("returns an isError response on invalid coordinates", async () => {
-      const result = (await agent.callTool("calculate_distance", {
-        startLat: -999,
-        startLon: 0,
-        endLat: 0,
-        endLon: 0,
-      })) as ToolResult;
-      expect(result.isError).toBe(true);
-      expect(findText(result)).toMatch(/Unable to calculate distance/);
+    it("throws on invalid coordinates via callTool", async () => {
+      await expect(
+        agent.callTool("calculate_distance", {
+          startLat: -999,
+          startLon: 0,
+          endLat: 0,
+          endLon: 0,
+        }),
+      ).rejects.toThrow();
     });
   });
 
@@ -243,23 +245,23 @@ describe("RouteAgent (index.ts)", () => {
       expect(data!.estimatedDuration).toBeCloseTo(data!.totalDistance / 5, 1);
     });
 
-    it("returns isError when fewer than 2 waypoints are supplied", async () => {
-      const result = (await agent.callTool("optimize_waypoints", {
-        waypoints: [{ lat: 42, lon: -71 }],
-      })) as ToolResult;
-      expect(result.isError).toBe(true);
-      expect(findText(result)).toMatch(/at least 2 waypoints/i);
+    it("throws when fewer than 2 waypoints are supplied", async () => {
+      await expect(
+        agent.callTool("optimize_waypoints", {
+          waypoints: [{ lat: 42, lon: -71 }],
+        }),
+      ).rejects.toThrow(/at least 2 waypoints/i);
     });
 
-    it("returns isError on malformed waypoints (invalid coordinates)", async () => {
-      const result = (await agent.callTool("optimize_waypoints", {
-        waypoints: [
-          { lat: 999, lon: -71 },
-          { lat: 42, lon: -71 },
-        ],
-      })) as ToolResult;
-      expect(result.isError).toBe(true);
-      expect(findText(result)).toMatch(/Unable to optimize waypoints/);
+    it("throws on malformed waypoints (invalid coordinates)", async () => {
+      await expect(
+        agent.callTool("optimize_waypoints", {
+          waypoints: [
+            { lat: 999, lon: -71 },
+            { lat: 42, lon: -71 },
+          ],
+        }),
+      ).rejects.toThrow();
     });
   });
 
