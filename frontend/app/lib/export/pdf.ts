@@ -98,7 +98,7 @@ function addTitlePage(
   // Passage name
   pdf.setFontSize(20)
   pdf.setFont('helvetica', 'normal')
-  const lines = pdf.splitTextToSize(passage.name, contentWidth)
+  const lines = pdf.splitTextToSize(passage.name || 'Passage Plan', contentWidth)
   pdf.text(lines, margin, y)
   y += lines.length * 8 + 10
 
@@ -112,46 +112,74 @@ function addTitlePage(
   pdf.setFont('helvetica', 'normal')
   
   // From/To
-  pdf.text(`From: ${passage.departure.name}`, margin, y)
+  pdf.text(`From: ${passage.departure?.name ?? 'Unknown'}`, margin, y)
   y += 7
-  pdf.text(`To: ${passage.destination.name}`, margin, y)
+  pdf.text(`To: ${passage.destination?.name ?? 'Unknown'}`, margin, y)
   y += 10
 
-  // Key metrics
-  pdf.text(`Distance: ${passage.distance.toFixed(1)} nautical miles`, margin, y)
-  y += 7
-  pdf.text(`Estimated Duration: ${formatDuration(passage.estimatedDuration)}`, margin, y)
-  y += 7
-  pdf.text(`Departure: ${formatDateTime(passage.departureTime)}`, margin, y)
-  y += 7
-  pdf.text(`ETA: ${formatDateTime(passage.estimatedArrivalTime)}`, margin, y)
-  y += 15
+  // Key metrics — guard optional numeric fields so a plan without distance /
+  // duration metadata still renders instead of throwing on `.toFixed`.
+  if (typeof passage.distance === 'number' && Number.isFinite(passage.distance)) {
+    pdf.text(`Distance: ${passage.distance.toFixed(1)} nautical miles`, margin, y)
+    y += 7
+  }
+  if (
+    typeof passage.estimatedDuration === 'number' &&
+    Number.isFinite(passage.estimatedDuration)
+  ) {
+    pdf.text(`Estimated Duration: ${formatDuration(passage.estimatedDuration)}`, margin, y)
+    y += 7
+  }
+  if (passage.departureTime) {
+    pdf.text(`Departure: ${formatDateTime(passage.departureTime)}`, margin, y)
+    y += 7
+  }
+  if (passage.estimatedArrivalTime) {
+    pdf.text(`ETA: ${formatDateTime(passage.estimatedArrivalTime)}`, margin, y)
+    y += 7
+  }
+  y += 8
 
-  // Vessel information (if available)
-  pdf.setFont('helvetica', 'bold')
-  pdf.text('VESSEL INFORMATION', margin, y)
-  y += 10
-  
-  pdf.setFont('helvetica', 'normal')
-  // TODO: Add vessel details when available
-  pdf.text('Vessel: [Vessel Name]', margin, y)
-  y += 7
-  pdf.text('Type: Sailboat', margin, y)
-  y += 7
-  pdf.text('Draft: 5.0 ft', margin, y)
-  y += 15
+  // Vessel information — rendered only from real supplied values. Never
+  // fabricate draft: this is a safety document and a wrong draft is dangerous.
+  if (passage.vessel?.name || passage.vessel?.type || passage.vessel?.draft != null) {
+    pdf.setFont('helvetica', 'bold')
+    pdf.text('VESSEL INFORMATION', margin, y)
+    y += 10
 
-  // Weather limits
-  pdf.setFont('helvetica', 'bold')
-  pdf.text('PLANNING PARAMETERS', margin, y)
-  y += 10
-  
-  pdf.setFont('helvetica', 'normal')
-  pdf.text(`Max Wind Speed: ${passage.preferences.maxWindSpeed} knots`, margin, y)
-  y += 7
-  pdf.text(`Max Wave Height: ${passage.preferences.maxWaveHeight} meters`, margin, y)
-  y += 7
-  pdf.text(`Night Sailing: ${passage.preferences.avoidNight ? 'Avoid' : 'Allowed'}`, margin, y)
+    pdf.setFont('helvetica', 'normal')
+    if (passage.vessel?.name) {
+      pdf.text(`Vessel: ${passage.vessel.name}`, margin, y)
+      y += 7
+    }
+    if (passage.vessel?.type) {
+      pdf.text(`Type: ${passage.vessel.type}`, margin, y)
+      y += 7
+    }
+    if (typeof passage.vessel?.draft === 'number' && Number.isFinite(passage.vessel.draft)) {
+      pdf.text(`Draft: ${passage.vessel.draft.toFixed(1)} ft`, margin, y)
+      y += 7
+    }
+    y += 8
+  }
+
+  // Weather limits — only when preferences were supplied.
+  if (passage.preferences) {
+    pdf.setFont('helvetica', 'bold')
+    pdf.text('PLANNING PARAMETERS', margin, y)
+    y += 10
+
+    pdf.setFont('helvetica', 'normal')
+    if (passage.preferences.maxWindSpeed != null) {
+      pdf.text(`Max Wind Speed: ${passage.preferences.maxWindSpeed} knots`, margin, y)
+      y += 7
+    }
+    if (passage.preferences.maxWaveHeight != null) {
+      pdf.text(`Max Wave Height: ${passage.preferences.maxWaveHeight} meters`, margin, y)
+      y += 7
+    }
+    pdf.text(`Night Sailing: ${passage.preferences.avoidNight ? 'Avoid' : 'Allowed'}`, margin, y)
+  }
   
   // Footer
   const footerY = pdf.internal.pageSize.getHeight() - 20
@@ -195,19 +223,20 @@ function addRouteOverview(
   y += 8
 
   pdf.setFont('helvetica', 'normal')
-  
+
   // Departure
-  pdf.text(truncateText(passage.departure.name, 45), col1, y)
-  pdf.text(formatCoordinates(passage.departure.coordinates), col2, y)
+  pdf.text(truncateText(passage.departure?.name ?? 'Departure', 45), col1, y)
+  pdf.text(formatCoordinates(passage.departure?.coordinates), col2, y)
   pdf.text('-', col3, y)
   pdf.text('0.0 nm', col4, y)
-  pdf.text(formatTime(passage.departureTime), col5, y)
+  pdf.text(passage.departureTime ? formatTime(passage.departureTime) : '-', col5, y)
   y += 7
 
   // Waypoints
+  const routeSegments: LoosePassage[] = Array.isArray(passage.route) ? passage.route : []
   let cumulativeDistance = 0
-  passage.waypoints.forEach((waypoint: LoosePassage, index: number) => {
-    const segment = passage.route[index]
+  ;(passage.waypoints ?? []).forEach((waypoint: LoosePassage, index: number) => {
+    const segment = routeSegments[index]
     if (segment) {
       cumulativeDistance += segment.distance
       
@@ -229,23 +258,27 @@ function addRouteOverview(
   })
   
   // Destination
-  const lastSegment = passage.route[passage.route.length - 1]
+  const lastSegment = routeSegments[routeSegments.length - 1]
   if (lastSegment) {
-    pdf.text(truncateText(passage.destination.name, 45), col1, y)
-    pdf.text(formatCoordinates(passage.destination.coordinates), col2, y)
+    pdf.text(truncateText(passage.destination?.name ?? 'Destination', 45), col1, y)
+    pdf.text(formatCoordinates(passage.destination?.coordinates), col2, y)
     pdf.text(`${lastSegment.bearing.toFixed(0)}° T`, col3, y)
     pdf.text(`${lastSegment.distance.toFixed(1)} nm`, col4, y)
-    pdf.text(formatTime(passage.estimatedArrivalTime), col5, y)
+    pdf.text(passage.estimatedArrivalTime ? formatTime(passage.estimatedArrivalTime) : '-', col5, y)
     y += 10
   }
-  
+
   // Total line
   pdf.line(margin, y, margin + contentWidth, y)
   y += 7
   pdf.setFont('helvetica', 'bold')
   pdf.text('TOTAL', col1, y)
-  pdf.text(`${passage.distance.toFixed(1)} nm`, col4, y)
-  pdf.text(formatDuration(passage.estimatedDuration), col5, y)
+  if (typeof passage.distance === 'number' && Number.isFinite(passage.distance)) {
+    pdf.text(`${passage.distance.toFixed(1)} nm`, col4, y)
+  }
+  if (typeof passage.estimatedDuration === 'number' && Number.isFinite(passage.estimatedDuration)) {
+    pdf.text(formatDuration(passage.estimatedDuration), col5, y)
+  }
 }
 
 function addWaypointDetails(
@@ -262,17 +295,18 @@ function addWaypointDetails(
 
   // Departure details
   y = addWaypointInfo(pdf, {
-    name: passage.departure.name,
-    coordinates: passage.departure.coordinates,
+    name: passage.departure?.name ?? 'Departure',
+    coordinates: passage.departure?.coordinates,
     type: 'DEPARTURE',
-    facilities: passage.departure.facilities,
-    vhfChannel: passage.departure.vhfChannel,
-    notes: passage.departure.notes,
+    facilities: passage.departure?.facilities,
+    vhfChannel: passage.departure?.vhfChannel,
+    notes: passage.departure?.notes,
     time: passage.departureTime
   }, y, margin, contentWidth)
 
   // Waypoint details
-  passage.waypoints.forEach((waypoint: LoosePassage, index: number) => {
+  const detailSegments: LoosePassage[] = Array.isArray(passage.route) ? passage.route : []
+  ;(passage.waypoints ?? []).forEach((waypoint: LoosePassage, index: number) => {
     if (y > pdf.internal.pageSize.getHeight() - 60) {
       pdf.addPage()
       y = margin
@@ -280,10 +314,10 @@ function addWaypointDetails(
 
     const eta = calculateETA(
       passage.departureTime,
-      passage.route.slice(0, index + 1).reduce((sum: number, seg: LoosePassage) => sum + seg.distance, 0),
+      detailSegments.slice(0, index + 1).reduce((sum: number, seg: LoosePassage) => sum + (seg.distance ?? 0), 0),
       passage.estimatedDuration / passage.distance
     )
-    
+
     y = addWaypointInfo(pdf, {
       name: waypoint.name,
       coordinates: waypoint.coordinates,
@@ -300,12 +334,12 @@ function addWaypointDetails(
   }
   
   addWaypointInfo(pdf, {
-    name: passage.destination.name,
-    coordinates: passage.destination.coordinates,
+    name: passage.destination?.name ?? 'Destination',
+    coordinates: passage.destination?.coordinates,
     type: 'DESTINATION',
-    facilities: passage.destination.facilities,
-    vhfChannel: passage.destination.vhfChannel,
-    notes: passage.destination.notes,
+    facilities: passage.destination?.facilities,
+    vhfChannel: passage.destination?.vhfChannel,
+    notes: passage.destination?.notes,
     time: passage.estimatedArrivalTime
   }, y, margin, contentWidth)
 }
@@ -456,24 +490,28 @@ function addSafetyInformation(
   y += 12
 
   pdf.setFontSize(10)
-  
+
+  const safety = passage.safety ?? {}
+
   // VHF Channels
   pdf.setFont('helvetica', 'bold')
   pdf.text('VHF MONITORING', margin, y)
   y += 7
-  
+
   pdf.setFont('helvetica', 'normal')
-  pdf.text(`Channels: ${passage.safety.vhfChannels.join(', ')}`, margin, y)
+  const vhfChannels = Array.isArray(safety.vhfChannels) ? safety.vhfChannels : [16]
+  pdf.text(`Channels: ${vhfChannels.join(', ')}`, margin, y)
   y += 10
 
   // Navigation Warnings
-  if (passage.safety.navigationWarnings.length > 0) {
+  const navWarnings: string[] = Array.isArray(safety.navigationWarnings) ? safety.navigationWarnings : []
+  if (navWarnings.length > 0) {
     pdf.setFont('helvetica', 'bold')
     pdf.text('NAVIGATION WARNINGS', margin, y)
     y += 7
-    
+
     pdf.setFont('helvetica', 'normal')
-    passage.safety.navigationWarnings.forEach((warning: string) => {
+    navWarnings.forEach((warning: string) => {
       const warningLines = pdf.splitTextToSize(`• ${warning}`, contentWidth - 5)
       pdf.text(warningLines, margin + 5, y)
       y += warningLines.length * 5 + 3
@@ -494,7 +532,7 @@ function addSafetyInformation(
   pdf.text('• SeaTow: 1-800-473-2869', margin, y)
   
   // Add custom emergency contacts if available
-  passage.safety.emergencyContacts.forEach((contact: LoosePassage) => {
+  ;(Array.isArray(safety.emergencyContacts) ? safety.emergencyContacts : []).forEach((contact: LoosePassage) => {
     y += 6
     let contactText = `• ${contact.name}`
     if (contact.vhfChannel) contactText += ` - VHF ${contact.vhfChannel}`
@@ -521,7 +559,10 @@ function addPageNumbers(pdf: jsPDF): void {
 }
 
 // Helper functions
-function formatCoordinates(coords: { lat: number; lng: number }): string {
+function formatCoordinates(coords: { lat: number; lng: number } | undefined | null): string {
+  if (!coords || typeof coords.lat !== 'number' || typeof coords.lng !== 'number') {
+    return '—'
+  }
   const latDir = coords.lat >= 0 ? 'N' : 'S'
   const lngDir = coords.lng >= 0 ? 'E' : 'W'
   return `${Math.abs(coords.lat).toFixed(4)}°${latDir}, ${Math.abs(coords.lng).toFixed(4)}°${lngDir}`

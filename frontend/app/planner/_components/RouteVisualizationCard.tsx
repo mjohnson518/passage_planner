@@ -14,6 +14,7 @@ import { Button } from "../../components/ui/button";
 import { SendFloatPlanButton } from "../../components/planner/SendFloatPlanButton";
 import { SharePlanButton } from "../../components/planner/SharePlanButton";
 import { ChartplotterExportMenu } from "../../components/planner/ChartplotterExportMenu";
+import { authedFetch } from "../../lib/apiClient";
 import { features } from "../../lib/features";
 import type { PassageExport } from "../../types/shared";
 import type { PassagePlanningResponse } from "../../../lib/services/passagePlanningService";
@@ -65,18 +66,17 @@ export function RouteVisualizationCard({
               onClick={async () => {
                 if (!passagePlan) return;
                 try {
-                  const res = await fetch(
-                    `${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080"}/api/passages`,
-                    {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      credentials: "include",
-                      body: JSON.stringify({
-                        name: `${departure} → ${destination}`,
-                        plan: passagePlan,
-                      }),
-                    },
-                  );
+                  // Route through authedFetch so the Supabase bearer token is
+                  // attached (plus cookies) — POST /api/passages requires auth
+                  // via verifyAuthAndGetUserId; a cookie-only request 401s.
+                  const res = await authedFetch("/api/passages", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      name: `${departure} → ${destination}`,
+                      plan: passagePlan,
+                    }),
+                  });
                   if (!res.ok) throw new Error(`HTTP ${res.status}`);
                   const body = (await res.json().catch(() => ({}))) as {
                     passage?: { id?: string };
@@ -122,6 +122,11 @@ export function RouteVisualizationCard({
                   vesselName={boat || undefined}
                   buildPassage={() => ({
                     name: `${departure} to ${destination}`,
+                    distance:
+                      passagePlan?.route?.distanceNm ??
+                      passagePlan?.route?.distance,
+                    estimatedDuration:
+                      passagePlan?.route?.estimatedDurationHours,
                     waypoints: (passagePlan?.route?.waypoints ?? []).map(
                       (w: any) => ({
                         name: w.name ?? "Waypoint",
@@ -158,14 +163,54 @@ export function RouteVisualizationCard({
                   size="sm"
                   variant="outline"
                   onClick={async () => {
-                    if (passagePlan) {
-                      const { generatePassagePDF } = await import(
+                    if (!passagePlan) return;
+                    try {
+                      const { downloadPassagePDF } = await import(
                         "../../lib/export/pdf"
                       );
-                      generatePassagePDF({
+                      const navWarnings = (
+                        passagePlan.navigationWarnings?.warnings ?? []
+                      ).map((w: any) => w.title ?? w.description ?? "");
+                      await downloadPassagePDF({
                         name: `${departure} to ${destination}`,
-                      } as PassageExport);
-                      toast.success("PDF export started");
+                        distance:
+                          passagePlan.route?.distanceNm ??
+                          passagePlan.route?.distance,
+                        estimatedDuration:
+                          passagePlan.route?.estimatedDurationHours,
+                        departure: {
+                          name: departure,
+                          coordinates: {
+                            lat: departureCoords.latitude,
+                            lng: departureCoords.longitude,
+                          },
+                        },
+                        destination: {
+                          name: destination,
+                          coordinates: {
+                            lat: destinationCoords.latitude,
+                            lng: destinationCoords.longitude,
+                          },
+                        },
+                        waypoints: (passagePlan.route?.waypoints ?? []).map(
+                          (w: any) => ({
+                            name: w.name ?? "Waypoint",
+                            coordinates: {
+                              lat: w.latitude,
+                              lng: w.longitude,
+                            },
+                          }),
+                        ),
+                        vessel: boat ? { name: boat } : undefined,
+                        safety: {
+                          vhfChannels: [16],
+                          navigationWarnings: navWarnings,
+                          emergencyContacts: [],
+                        },
+                      } as unknown as PassageExport);
+                      toast.success("PDF downloaded");
+                    } catch (err) {
+                      toast.error("PDF export failed. Please try again.");
                     }
                   }}
                 >

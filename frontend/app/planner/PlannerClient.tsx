@@ -1,6 +1,7 @@
 "use client";
 
 import RequireAuth from "../components/auth/RequireAuth";
+import { Header } from "../components/layout/Header";
 import { DepartureCandidatesInput } from "../components/planner/DepartureCandidatesInput";
 import { PlannerHeader } from "./_components/PlannerHeader";
 import { AgentStatusCard } from "./_components/AgentStatusCard";
@@ -14,8 +15,10 @@ function PlannerPageInner() {
   const planner = usePlannerState();
 
   return (
-    <div className="container mx-auto px-4 py-6 max-w-4xl">
-      <PlannerHeader />
+    <>
+      <Header />
+      <div className="container mx-auto px-4 py-6 max-w-4xl">
+        <PlannerHeader />
 
       {/* Agent Status Display */}
       {planner.loading && (
@@ -87,7 +90,8 @@ function PlannerPageInner() {
         onCancel={() => planner.back()}
         onSubmit={planner.handleSubmit}
       />
-    </div>
+      </div>
+    </>
   );
 }
 

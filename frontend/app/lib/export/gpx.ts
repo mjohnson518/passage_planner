@@ -89,9 +89,24 @@ function buildRoute(passage: any): string {
     </rtept>`)
   })
   
+  // Distance / ETA are optional on the planner's buildPassage shape — guard
+  // them so a route with no distance metadata still exports rather than
+  // throwing on `.toFixed`/`formatDuration(undefined)`.
+  const descParts: string[] = []
+  if (typeof passage.distance === 'number' && Number.isFinite(passage.distance)) {
+    descParts.push(`Distance: ${passage.distance.toFixed(1)} nm`)
+  }
+  if (
+    typeof passage.estimatedDuration === 'number' &&
+    Number.isFinite(passage.estimatedDuration)
+  ) {
+    descParts.push(`ETA: ${formatDuration(passage.estimatedDuration)}`)
+  }
+  const descXML = descParts.length > 0 ? `
+    <desc>${escapeXML(descParts.join(', '))}</desc>` : ''
+
   return `  <rte>
-    <name>${escapeXML(passage.name)}</name>
-    <desc>Distance: ${passage.distance.toFixed(1)} nm, ETA: ${formatDuration(passage.estimatedDuration)}</desc>
+    <name>${escapeXML(passage.name)}</name>${descXML}
 ${routePoints.join('\n')}
   </rte>`
 }

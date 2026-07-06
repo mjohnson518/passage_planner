@@ -81,6 +81,15 @@ export function WaterPlanningSection({
               gal
             </strong>
           </p>
+          {passagePlan &&
+            waterCapacity <
+              (passagePlan.route.estimatedDurationHours / 24) *
+                (crewSize || 2) *
+                1.3 && (
+              <p className="text-destructive font-semibold">
+                Insufficient water with 30% reserve!
+              </p>
+            )}
         </div>
       )}
     </div>

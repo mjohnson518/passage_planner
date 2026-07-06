@@ -25,30 +25,51 @@ export function WeatherResultsCard({
           <Ship className="h-5 w-5" />
           2. Weather Conditions
         </CardTitle>
-        {/* 3.1 — Weather data timestamp with staleness color coding */}
-        {passagePlan.weather?.departure?.issuedAt &&
-          (() => {
-            const issuedAt = new Date(passagePlan.weather.departure.issuedAt);
-            // oxlint-disable-next-line react-doctor/rendering-hydration-mismatch-time -- intentional client-only staleness clock; output renders inside a suppressHydrationWarning <p>.
-            const ageMs = Date.now() - issuedAt.getTime();
-            const ageMin = Math.round(ageMs / 60000);
-            const color =
-              ageMs < 30 * 60 * 1000
-                ? "text-success"
-                : ageMs < 60 * 60 * 1000
-                  ? "text-warning"
-                  : "text-destructive";
-            const staleLabel =
-              ageMs >= 60 * 60 * 1000 ? " ⚠ STALE — verify independently" : "";
+        {/* 3.1 — Weather data timestamp with staleness color coding.
+            Prefer the forecast issue time (issuedAt); fall back to the
+            response timestamp. When neither is present we must NOT imply the
+            data is fresh — surface an explicit "age unknown" warning. */}
+        {(() => {
+          const rawTs =
+            passagePlan.weather?.departure?.issuedAt ??
+            passagePlan.weather?.departure?.timestamp;
+          if (!rawTs) {
             return (
-              // Client-only relative time (Date.now / toLocaleTimeString) —
-              // intentionally differs from any server render.
-              <p className={`text-xs mt-1 ${color}`} suppressHydrationWarning>
-                Data from: {issuedAt.toLocaleTimeString()} ({ageMin} min ago)
-                {staleLabel}
+              <p className="text-xs mt-1 text-destructive">
+                ⚠ Weather data age unknown — verify independently before
+                relying on this forecast.
               </p>
             );
-          })()}
+          }
+          const issuedAt = new Date(rawTs);
+          if (Number.isNaN(issuedAt.getTime())) {
+            return (
+              <p className="text-xs mt-1 text-destructive">
+                ⚠ Weather data age unknown — verify independently before
+                relying on this forecast.
+              </p>
+            );
+          }
+          // oxlint-disable-next-line react-doctor/rendering-hydration-mismatch-time -- intentional client-only staleness clock; output renders inside a suppressHydrationWarning <p>.
+          const ageMs = Date.now() - issuedAt.getTime();
+          const ageMin = Math.round(ageMs / 60000);
+          const color =
+            ageMs < 30 * 60 * 1000
+              ? "text-success"
+              : ageMs < 60 * 60 * 1000
+                ? "text-warning"
+                : "text-destructive";
+          const staleLabel =
+            ageMs >= 60 * 60 * 1000 ? " ⚠ STALE — verify independently" : "";
+          return (
+            // Client-only relative time (Date.now / toLocaleTimeString) —
+            // intentionally differs from any server render.
+            <p className={`text-xs mt-1 ${color}`} suppressHydrationWarning>
+              Data from: {issuedAt.toLocaleTimeString()} ({ageMin} min ago)
+              {staleLabel}
+            </p>
+          );
+        })()}
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="grid md:grid-cols-2 gap-4">
@@ -61,7 +82,7 @@ export function WeatherResultsCard({
               </p>
               <p>
                 <strong>Wind:</strong>{" "}
-                {passagePlan.weather.departure.windDescription} kt
+                {passagePlan.weather.departure.windDescription}
               </p>
               <p>
                 <strong>Waves:</strong>{" "}
@@ -90,7 +111,7 @@ export function WeatherResultsCard({
               </p>
               <p>
                 <strong>Wind:</strong>{" "}
-                {passagePlan.weather.destination.windDescription} kt
+                {passagePlan.weather.destination.windDescription}
               </p>
               <p>
                 <strong>Waves:</strong>{" "}

@@ -14,7 +14,8 @@ import type { PassageExport } from "../../types/shared";
 //
 // Per-waypoint elements we emit:
 //   - position(lat, lon) — required
-//   - leg(geometryType="Loxodrome") — required on all but the last waypoint;
+//   - leg(geometryType="Loxodrome") — describes the segment arriving at a
+//     waypoint, so present on waypoints 2..N (omitted on the first);
 //     "Loxodrome" (rhumb line) is the standard for coastal sailing
 //   - defaultWaypoint(radius) — sets a sensible default arrival radius
 //
@@ -50,16 +51,17 @@ export function passageToRTZ(
 
   const waypointsXml = points
     .map((p, idx) => {
-      const isLast = idx === points.length - 1;
+      const isFirst = idx === 0;
       // Each waypoint needs a unique id within the route. RTZ ids are
       // 1-based integers per the spec.
       const id = idx + 1;
       const lat = p.lat.toFixed(6);
       const lon = p.lon.toFixed(6);
       const name = escapeXml(p.name);
-      // Leg geometry attaches to the waypoint that begins each leg, so the
-      // final waypoint has no leg element.
-      const leg = isLast ? "" : `      <leg geometryType="Loxodrome"/>`;
+      // Per RTZ (CIRM / IEC 61174) the leg element describes the segment
+      // arriving AT a waypoint (from the previous waypoint), so it is omitted
+      // on the first waypoint and present on every waypoint 2..N (incl. last).
+      const leg = isFirst ? "" : `      <leg geometryType="Loxodrome"/>`;
       return `    <waypoint id="${id}" name="${name}">
       <position lat="${lat}" lon="${lon}"/>
 ${leg}    </waypoint>`;
