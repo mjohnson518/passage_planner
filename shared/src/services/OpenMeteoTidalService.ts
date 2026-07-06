@@ -89,11 +89,17 @@ export class OpenMeteoTidalService {
       };
     }
 
+    // SAFETY: request UTC, not `auto`. With timezone=auto Open-Meteo returns
+    // location-local timestamps WITHOUT an offset (e.g. "2026-07-05T14:00");
+    // `new Date()` would then parse them in the SERVER's timezone, shifting
+    // every high/low water by the location's UTC offset — a "high water 14:00
+    // when it's really 12:30" grounding hazard. In UTC we append "Z" so Dates
+    // are unambiguous.
     const data = (await this.tideBreaker.fire({
       latitude,
       longitude,
       hourly: "sea_level_height_msl",
-      timezone: "auto",
+      timezone: "UTC",
       forecast_days: forecastDays,
     })) as {
       hourly?: { time?: string[]; sea_level_height_msl?: (number | null)[] };
@@ -121,33 +127,61 @@ export class OpenMeteoTidalService {
   }
 
   /**
+   * Parse an Open-Meteo hourly timestamp as UTC. We request timezone=UTC, but
+   * the API still returns strings without a "Z" suffix (e.g. "2026-07-05T14:00")
+   * which `new Date()` would interpret in the server's local zone. Appending
+   * "Z" pins them to UTC.
+   */
+  private parseUtc(t: string): Date {
+    return new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(t) ? t : `${t}Z`);
+  }
+
+  /**
    * Walk the hourly height series and emit a high-water mark at each local
-   * maximum and a low-water mark at each local minimum. We require the
-   * extremum to differ from the surrounding 3-hour window by ≥0.05m to
-   * suppress noise from the modelled signal.
+   * maximum and a low-water mark at each local minimum.
+   *
+   * We detect extremes by the SIGN CHANGE of the first difference (slope),
+   * not by an absolute height gap. A fixed 0.05m gate silently suppressed all
+   * highs/lows in micro-tidal regions (Mediterranean ranges of 0.3–0.4m, where
+   * the hourly step near a peak is only ~0.05m) — which is precisely where this
+   * modelled fallback is supposed to help. A tiny slope epsilon (5mm) ignores
+   * numerical jitter while still resolving small-range tides.
    */
   private extractHighsAndLows(
     times: string[],
     heights: (number | null)[],
   ): ModelledTidePrediction[] {
     const result: ModelledTidePrediction[] = [];
-    const threshold = 0.05; // metres
+    const slopeEps = 0.005; // metres — treat sub-5mm hourly change as flat
 
-    for (let i = 1; i < heights.length - 1; i++) {
+    let prevSlope = 0; // -1 falling, +1 rising, 0 flat/unknown
+    for (let i = 1; i < heights.length; i++) {
       const h = heights[i];
       const prev = heights[i - 1];
-      const next = heights[i + 1];
-      if (h == null || prev == null || next == null) continue;
-
-      // Local maximum
-      if (h > prev + threshold && h > next + threshold) {
-        result.push({ t: new Date(times[i]), v: h, type: "H" });
+      if (h == null || prev == null) {
+        prevSlope = 0; // gap in data — reset slope tracking
         continue;
       }
-      // Local minimum
-      if (h < prev - threshold && h < next - threshold) {
-        result.push({ t: new Date(times[i]), v: h, type: "L" });
+
+      const diff = h - prev;
+      const slope = diff > slopeEps ? 1 : diff < -slopeEps ? -1 : 0;
+      if (slope === 0) continue; // flat — hold prevSlope across the plateau
+
+      // Rising then falling => the previous sample (i-1) is a high water.
+      if (prevSlope === 1 && slope === -1) {
+        result.push({ t: this.parseUtc(times[i - 1]), v: prev, type: "H" });
+      } else if (prevSlope === -1 && slope === 1) {
+        // Falling then rising => the previous sample is a low water.
+        result.push({ t: this.parseUtc(times[i - 1]), v: prev, type: "L" });
       }
+      prevSlope = slope;
+    }
+
+    if (result.length === 0) {
+      this.logger.warn(
+        { samples: heights.length },
+        "OpenMeteo modelled tide series yielded no detectable highs/lows",
+      );
     }
 
     return result;

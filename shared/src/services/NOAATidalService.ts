@@ -196,10 +196,14 @@ export class NOAATidalService {
       // Cache for 30 days (stations don't change often)
       await this.cache.setWithTTL(cacheKey, nearbyStations, 2592000); // 30 days = 2592000 seconds
 
-      // Also store fallback cache for circuit breaker
+      // Also store fallback cache for circuit breaker. Store the FULL station
+      // list (not this query's location-filtered top-10): during a circuit-open
+      // event a query for a DIFFERENT location reads this fallback and then
+      // distance-filters it. If we stored one location's neighbours, every other
+      // location would distance-filter to empty and wrongly report "no stations".
       await this.cache.setWithTTL(
         "tidal:stations:fallback",
-        nearbyStations,
+        allStations,
         7776000,
       ); // 90 days fallback
 
@@ -237,12 +241,27 @@ export class NOAATidalService {
         "Returning cached tidal predictions",
       );
       // JSON round-trip through the cache turns Date into string; rehydrate so
-      // downstream freshness assertions work on a real Date instance.
+      // downstream consumers work on real Date instances. This covers not just
+      // fetchedAt (freshness assertion) but every predictions[].time and
+      // extremes[].time — calculateTidalWindows calls .getTime() on those and
+      // would throw "getTime is not a function" on any cache hit otherwise.
       const cachedValue = cachedData.value;
       if (cachedValue.fetchedAt && !(cachedValue.fetchedAt instanceof Date)) {
         cachedValue.fetchedAt = new Date(
           cachedValue.fetchedAt as unknown as string,
         );
+      }
+      if (Array.isArray(cachedValue.predictions)) {
+        cachedValue.predictions = cachedValue.predictions.map((p) => ({
+          ...p,
+          time: p.time instanceof Date ? p.time : new Date(p.time),
+        }));
+      }
+      if (Array.isArray(cachedValue.extremes)) {
+        cachedValue.extremes = cachedValue.extremes.map((e) => ({
+          ...e,
+          time: e.time instanceof Date ? e.time : new Date(e.time),
+        }));
       }
       return cachedValue;
     }

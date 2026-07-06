@@ -228,7 +228,10 @@ export class TidalAgent extends BaseAgent {
       // If stationId is 'nearest' or not provided, find nearest station by coordinates
       let resolvedStationId = stationId;
       if (!stationId || stationId === "nearest") {
-        if (!latitude || !longitude) {
+        // Use == null (not falsy): latitude 0 (equator) and longitude 0 (prime
+        // meridian — English Channel / Bay of Biscay, a common sailing area
+        // served by the modelled-tide fallback below) are valid coordinates.
+        if (latitude == null || longitude == null) {
           return {
             content: [
               {
@@ -266,6 +269,15 @@ export class TidalAgent extends BaseAgent {
                 (24 * 60 * 60 * 1000),
             ),
           );
+          const modelledWarnings: string[] = [];
+          if (modelled.predictions.length === 0) {
+            // No detectable highs/lows in the modelled series — do NOT present
+            // this as "tides look calm". Surface it as unavailable so the
+            // planner does not treat absence of data as absence of tide.
+            modelledWarnings.push(
+              "⚠️ MODELLED TIDE UNAVAILABLE - no high/low water could be resolved for this location; verify tidal conditions from an official tide table before departure",
+            );
+          }
           return {
             content: [
               {
@@ -294,6 +306,7 @@ export class TidalAgent extends BaseAgent {
                   modelled: true,
                   caveat: modelled.caveat,
                   fetchedAt: modelled.fetchedAt,
+                  freshnessWarnings: modelledWarnings,
                 },
               },
             ],
@@ -353,16 +366,40 @@ export class TidalAgent extends BaseAgent {
         longitude,
       );
 
+      // Fetch real tidal-current predictions so the orchestrator's ETA
+      // current-adjustment (SimpleOrchestrator.adjustRouteForCurrents reads
+      // data.currents) runs on actual NOAA data rather than always falling
+      // back to "no current data". getCurrentPredictions degrades to [] for
+      // stations without current products — that's honest "unavailable".
+      const durationHours = Math.max(
+        1,
+        Math.ceil(
+          (new Date(endDate).getTime() - new Date(startDate).getTime()) /
+            (1000 * 60 * 60),
+        ),
+      );
+      const currents = await this.tidalService.getCurrentPredictions(
+        resolvedStationId,
+        new Date(startDate),
+        durationHours,
+      );
+
       return {
         content: [
           {
             type: "text",
-            text: this.formatTidalSummary(predictions, resolvedStationId),
+            text: this.formatTidalSummary(
+              predictions,
+              resolvedStationId,
+              new Date(startDate),
+              new Date(endDate),
+            ),
           },
           {
             type: "data",
             data: {
               ...predictions,
+              currents,
               freshnessWarnings,
             },
           },
@@ -389,13 +426,27 @@ export class TidalAgent extends BaseAgent {
       const duration =
         (new Date(endDate).getTime() - new Date(startDate).getTime()) /
         (1000 * 60 * 60);
+      // UNITS: NOAATidalService fetches predictions in `english` (feet) and
+      // compares heights directly against these thresholds — so requiredDepth
+      // (feet) and bridgeClearance (feet) must be passed in FEET. The previous
+      // *0.3048 conversion compared a metres value against feet, approving
+      // windows at ~1/3 of the required height — a grounding-critical error.
+      //
+      // SAFETY MARGIN (CLAUDE.md): apply a 1.2x under-keel clearance factor so
+      // the minimum tide height carries the mandated 20% margin above the bare
+      // required depth.
+      const KEEL_CLEARANCE_FACTOR = 1.2;
       const windows = await this.tidalService.calculateTidalWindows(
         stationId,
         new Date(startDate),
         duration,
         {
-          minTideHeight: requiredDepth * 0.3048, // Convert feet to meters
-          preferRising: true,
+          minTideHeight: requiredDepth * KEEL_CLEARANCE_FACTOR, // feet, +20% keel clearance
+          // Bridge clearance (feet): tide must not be so HIGH the vessel can't
+          // pass under the span. Only constrain when the caller asked for it.
+          ...(bridgeClearance != null
+            ? { maxTideHeight: bridgeClearance }
+            : {}),
         },
       );
 
@@ -493,19 +544,44 @@ export class TidalAgent extends BaseAgent {
     return warnings;
   }
 
-  private formatTidalSummary(predictions: any, stationId: string): string {
-    const lines = [
-      `🌊 Tidal Predictions for Station ${stationId}`,
-      `Period: ${predictions.startDate.toLocaleDateString()} - ${predictions.endDate.toLocaleDateString()}`,
-      "",
-    ];
+  private formatTidalSummary(
+    predictions: any,
+    stationId: string,
+    requestedStart?: Date,
+    requestedEnd?: Date,
+  ): string {
+    // TidalData has no startDate/endDate fields — derive the period from the
+    // requested window, falling back to the first/last extreme time. Reading
+    // predictions.startDate here previously threw a TypeError on every call,
+    // turning get_tides into isError for every production passage plan.
+    const extremes = predictions.extremes;
+    const asDate = (v: any): Date | null => {
+      if (!v) return null;
+      const d = v instanceof Date ? v : new Date(v);
+      return Number.isNaN(d.getTime()) ? null : d;
+    };
+    const periodStart =
+      asDate(requestedStart) ?? asDate(extremes?.[0]?.time) ?? null;
+    const periodEnd =
+      asDate(requestedEnd) ??
+      asDate(extremes?.[extremes.length - 1]?.time) ??
+      null;
 
-    if (predictions.extremes && predictions.extremes.length > 0) {
+    const lines = [`🌊 Tidal Predictions for Station ${stationId}`];
+    if (periodStart && periodEnd) {
+      lines.push(
+        `Period: ${periodStart.toLocaleDateString()} - ${periodEnd.toLocaleDateString()}`,
+      );
+    }
+    lines.push("");
+
+    if (extremes && extremes.length > 0) {
       lines.push("**Tide Times:**");
-      predictions.extremes.slice(0, 8).forEach((extreme: any) => {
+      extremes.slice(0, 8).forEach((extreme: any) => {
         const icon = extreme.type === "high" ? "📈" : "📉";
+        const t = asDate(extreme.time);
         lines.push(
-          `${icon} ${extreme.time.toLocaleString()}: ${extreme.height.toFixed(1)}ft (${extreme.type})`,
+          `${icon} ${t ? t.toLocaleString() : "unknown time"}: ${extreme.height.toFixed(1)}ft (${extreme.type})`,
         );
       });
     }

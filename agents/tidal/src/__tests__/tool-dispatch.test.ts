@@ -23,6 +23,10 @@ const mockTidalService = {
   getTidalPredictions:
     jest.fn<(stationId: string, start: Date, end: Date) => Promise<any>>(),
   calculateTidalWindows: jest.fn<(...args: any[]) => Promise<any>>(),
+  getCurrentPredictions:
+    jest.fn<
+      (stationId: string, start: Date, hours?: number) => Promise<any[]>
+    >(async () => []),
 };
 
 jest.mock("@passage-planner/shared", () => {
@@ -57,9 +61,10 @@ const okPredictions = () => ({
   currentHeight: 5,
   datum: "MLLW",
   units: "english" as const,
+  // NOTE: real TidalData (NOAATidalService.getTidalPredictions) has NO
+  // startDate/endDate fields — formatTidalSummary must derive the period from
+  // the requested window / extremes, so we deliberately omit them here.
   fetchedAt: new Date(),
-  startDate: new Date(),
-  endDate: new Date(Date.now() + 24 * 3600_000),
 });
 
 describe("TidalAgent — callTool dispatch", () => {
@@ -238,7 +243,7 @@ describe("TidalAgent.calculateTidalWindows", () => {
     agent = new TidalAgent();
   });
 
-  it("converts requiredDepth from feet to metres and forwards to the service", async () => {
+  it("forwards requiredDepth in FEET with a 1.2x keel-clearance margin (no metric conversion)", async () => {
     mockTidalService.calculateTidalWindows.mockResolvedValue([
       { start: new Date(), end: new Date(Date.now() + 3600_000), minHeight: 3 },
     ]);
@@ -249,8 +254,26 @@ describe("TidalAgent.calculateTidalWindows", () => {
       requiredDepth: 10, // feet
     });
     const call = mockTidalService.calculateTidalWindows.mock.calls[0];
-    const opts = call[3] as { minTideHeight: number };
-    expect(opts.minTideHeight).toBeCloseTo(10 * 0.3048, 4);
+    const opts = call[3] as { minTideHeight: number; maxTideHeight?: number };
+    // NOAA predictions are in feet — threshold must stay in feet, with +20%
+    // under-keel clearance. The old *0.3048 conversion was a grounding bug.
+    expect(opts.minTideHeight).toBeCloseTo(10 * 1.2, 4);
+    expect(opts.maxTideHeight).toBeUndefined();
+  });
+
+  it("passes bridgeClearance through as maxTideHeight in feet", async () => {
+    mockTidalService.calculateTidalWindows.mockResolvedValue([]);
+    await agent.callTool("calculate_tidal_windows", {
+      stationId: "8443970",
+      startDate: new Date().toISOString(),
+      endDate: new Date(Date.now() + 6 * 3600_000).toISOString(),
+      requiredDepth: 10, // feet
+      bridgeClearance: 40, // feet
+    });
+    const call = mockTidalService.calculateTidalWindows.mock.calls[0];
+    const opts = call[3] as { minTideHeight: number; maxTideHeight?: number };
+    expect(opts.minTideHeight).toBeCloseTo(10 * 1.2, 4);
+    expect(opts.maxTideHeight).toBe(40);
   });
 
   it('returns a "no windows" summary when the service returns an empty set', async () => {

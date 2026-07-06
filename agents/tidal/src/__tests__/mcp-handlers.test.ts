@@ -37,6 +37,10 @@ const mockTidalService = {
   getTidalPredictions:
     jest.fn<(stationId: string, start: Date, end: Date) => Promise<unknown>>(),
   calculateTidalWindows: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
+  getCurrentPredictions:
+    jest.fn<
+      (stationId: string, start: Date, hours?: number) => Promise<unknown[]>
+    >(async () => []),
 };
 
 jest.mock("@passage-planner/shared", () => {
