@@ -108,7 +108,7 @@ export class WeatherRoutingService {
     windField: WindField,
     vesselSpeed: number,
     polar?: VesselPolar,
-  ): WeatherRoute {
+  ): WeatherRoute | null {
     const timeStepHours = 3; // 3-hour isochrone steps
     const bearingStep = 15; // 15° bearing increments
     const maxIterations = 40; // Max 40 steps (120 hours = 5 days)
@@ -250,8 +250,58 @@ export class WeatherRoutingService {
       }
     }
 
+    // SAFETY CRITICAL: If the isochrone search exhausted its iteration budget
+    // (120h / 5 days) without ever reaching the destination, there is NO valid
+    // weather route. Returning a degenerate one-point "route" here would make
+    // the orchestrator report usingWeatherRoute = true, drop the 20% weather
+    // buffer, and present a fabricated track. Instead we fail closed: log a
+    // safety warning and return null so the caller falls back to the direct
+    // route with the standard 20% weather-delay buffer.
+    if (!reachedDestination || !finalPoint) {
+      this.logger.warn(
+        {
+          start,
+          destination,
+          maxHours: maxIterations * timeStepHours,
+          safetyWarnings,
+        },
+        "Weather routing did not converge within 120h — using direct route",
+      );
+      return null;
+    }
+
     // Backtrace optimal route
     const routeWaypoints = this.backtraceRoute(finalPoint, start);
+
+    // The final isochrone point sits up to one time-step short of the
+    // destination. Append an explicit destination waypoint so the displayed/
+    // exported track actually terminates at the destination and its final leg
+    // is counted in totalDistance/totalTime.
+    const distToDest = this.haversineDistance(
+      finalPoint.latitude,
+      finalPoint.longitude,
+      destination.latitude,
+      destination.longitude,
+    );
+    if (distToDest > 0.01) {
+      const finalLegHours =
+        finalPoint.speed > 0 ? distToDest / finalPoint.speed : 0;
+      routeWaypoints.push({
+        latitude: destination.latitude,
+        longitude: destination.longitude,
+        time: new Date(finalPoint.time.getTime() + finalLegHours * 3600000),
+        speed: finalPoint.speed,
+        twa: finalPoint.twa,
+        tws: finalPoint.tws,
+        waveHeight: finalPoint.waveHeight,
+        bearing: this.bearing(
+          finalPoint.latitude,
+          finalPoint.longitude,
+          destination.latitude,
+          destination.longitude,
+        ),
+      });
+    }
 
     // Calculate totals
     let totalDistance = 0;

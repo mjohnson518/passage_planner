@@ -177,6 +177,10 @@ export class BathymetryService {
       waypointsChecked: number;
       averageDepth: number;
       shallowAreas: number;
+      /** Samples at 0 m (land / drying / awash) — treated as grounding hazards */
+      groundingHazards: number;
+      /** Samples with no depth data (NaN) — coverage gaps, sea state unverified */
+      unknownSamples: number;
     };
   }> {
     // Generate sample points along route at regular intervals
@@ -206,34 +210,51 @@ export class BathymetryService {
     const allDepths = await this.getDepthsAlongRoute(samplePoints);
 
     // Find minimum depth
+    // SAFETY CRITICAL: a 0 m sample means land / drying / awash — the shallowest
+    // possible grounding hazard. It must be included in the minimum, not skipped.
+    // NaN samples are unknown coverage gaps and are surfaced so callers know the
+    // analysis is incomplete rather than silently treating gaps as deep water.
     let minimumDepth = allDepths[0];
     let totalDepth = 0;
+    let validCount = 0;
     let shallowAreas = 0;
+    let groundingHazards = 0;
+    let unknownSamples = 0;
     const SHALLOW_THRESHOLD_METERS = 10; // 10 meters = ~33 feet
 
     for (const depth of allDepths) {
-      if (!isNaN(depth.depth) && depth.depth > 0) {
+      if (isNaN(depth.depth)) {
+        unknownSamples++;
+        continue; // Unknown — cannot be used as a minimum or in the average.
+      }
+
+      if (depth.depth === 0) {
+        // Land / drying bank / awash — grounding hazard and shallowest possible.
+        groundingHazards++;
+        shallowAreas++;
+      } else {
         totalDepth += depth.depth;
-
-        if (depth.depth < minimumDepth.depth || isNaN(minimumDepth.depth)) {
-          minimumDepth = depth;
-        }
-
+        validCount++;
         if (depth.depth < SHALLOW_THRESHOLD_METERS) {
           shallowAreas++;
         }
       }
-    }
 
-    const validDepths = allDepths.filter(d => !isNaN(d.depth) && d.depth > 0);
+      // Track the shallowest KNOWN sample, including 0 m grounding points.
+      if (isNaN(minimumDepth.depth) || depth.depth < minimumDepth.depth) {
+        minimumDepth = depth;
+      }
+    }
 
     return {
       minimumDepth,
       allDepths,
       routeAnalysis: {
         waypointsChecked: allDepths.length,
-        averageDepth: validDepths.length > 0 ? totalDepth / validDepths.length : NaN,
+        averageDepth: validCount > 0 ? totalDepth / validCount : NaN,
         shallowAreas,
+        groundingHazards,
+        unknownSamples,
       },
     };
   }

@@ -126,12 +126,13 @@ export class NDBCBuoyService {
   private readonly NDBC_REALTIME_BASE = 'https://www.ndbc.noaa.gov/data/realtime2';
   private readonly NDBC_SPEC_DATA = 'https://www.ndbc.noaa.gov/data/latest_obs';
 
-  // Wave hazard thresholds (in meters)
+  // Wave hazard thresholds (in meters) — lower bound of each band.
+  // Bands: safe ≤1.2m (<4ft), moderate 1.2–1.83m (4–6ft),
+  // elevated 1.83–3.05m (6–10ft), dangerous >3.05m (>10ft).
   private readonly WAVE_THRESHOLDS = {
-    safe: 1.2,        // < 4 feet - generally safe
-    moderate: 1.8,    // 4-6 feet - small craft advisory possible
-    elevated: 3.0,    // 6-10 feet - caution advised
-    dangerous: 3.0    // > 10 feet - avoid
+    moderate: 1.2,     // > 4 feet - small craft advisory possible
+    elevated: 1.83,    // > 6 feet - caution advised
+    dangerous: 3.05    // > 10 feet - avoid
   };
 
   constructor(cache: CacheManager, logger?: Logger) {
@@ -479,7 +480,12 @@ export class NDBCBuoyService {
       return {
         buoys: [],
         worstConditions: null,
-        overallHazard: { level: 'safe', description: 'No buoy data available for route area' },
+        // SAFETY: absence of buoy data must NEVER read as 'safe'.
+        overallHazard: {
+          level: 'unknown',
+          description: 'No buoy data available for route area',
+          advisory: 'Sea state could not be verified from buoys. Do not assume calm seas — verify independently against official NOAA marine forecasts before departure.'
+        },
         coverage: 'none'
       };
     }
@@ -500,9 +506,13 @@ export class NDBCBuoyService {
     }
 
     // Determine overall hazard based on worst conditions
-    const overallHazard = worstConditions
+    const overallHazard: WaveHazardLevel = worstConditions
       ? this.assessWaveHazard(worstConditions)
-      : { level: 'safe' as const, description: 'Unable to determine conditions' };
+      : {
+          level: 'unknown',
+          description: 'Unable to determine conditions',
+          advisory: 'Buoys were found but none reported wave height. Do not assume calm seas — verify sea state independently against official NOAA marine forecasts.'
+        };
 
     // Assess coverage
     const goodDataBuoys = buoys.filter(b => b.quality === 'good').length;

@@ -59,8 +59,6 @@ export interface GribServiceConfig {
   cacheMinutes?: number;
 }
 
-const MS_PER_KNOT = 1.94384; // 1 m/s = 1.94384 knots
-
 export class GribService {
   private logger: Logger;
   private cache: CacheManager;
@@ -102,18 +100,22 @@ export class GribService {
       // Build NOMADS filter URL for GFS data
       const gridPoints = await this.fetchGFSData(bounds, forecastHours, resolution, cycle);
 
+      const hasData = gridPoints.length > 0;
       const forecast: GriddedForecast = {
         bounds,
         resolution,
         referenceTime: cycle.time,
         forecastHours,
         grid: gridPoints,
-        source: 'NOAA GFS via NOMADS',
+        // SAFETY: never label data as NOAA GFS unless we actually parsed it.
+        // The NOMADS GRIB2 fetch/parse is not yet implemented, so this path
+        // currently yields no grid and degrades to 'unavailable'.
+        source: hasData ? 'NOAA GFS via NOMADS' : 'unavailable',
         metadata: {
           model: 'GFS',
           cycle: cycle.id,
           fetchedAt: new Date(),
-          coverage: gridPoints.length > 0 ? 'full' : 'unavailable',
+          coverage: hasData ? 'full' : 'unavailable',
         },
       };
 
@@ -139,7 +141,7 @@ export class GribService {
         referenceTime: new Date(),
         forecastHours,
         grid: [],
-        source: 'NOAA GFS via NOMADS',
+        source: 'unavailable',
         metadata: {
           model: 'GFS',
           cycle: 'unavailable',
@@ -274,120 +276,30 @@ export class GribService {
   }
 
   /**
-   * Fetch GFS data from NOAA NOMADS
-   * Uses the GrADS Data Server filter which provides subset extraction
+   * Fetch GFS data from NOAA NOMADS.
+   *
+   * SAFETY CRITICAL: This service must NEVER fabricate forecast data. Binary
+   * GRIB2 download/parsing from NOMADS is not yet implemented, so there is no
+   * real gridded wind/wave field available. Rather than invent climatological
+   * or random values and label them "NOAA GFS" (which would feed the isochrone
+   * weather-routing engine invented winds), we return an empty grid. The caller
+   * (getGriddedForecast) then reports coverage 'unavailable' and source
+   * 'unavailable', which makes the orchestrator skip weather routing and fall
+   * back to the direct route with the standard 20% weather-delay buffer.
+   *
+   * buildNOMADSUrl() constructs the correct filter URL for when real GRIB2
+   * parsing is wired in.
    */
   private async fetchGFSData(
-    bounds: { north: number; south: number; east: number; west: number },
-    forecastHours: number[],
-    resolution: number,
-    cycle: { id: string; time: Date; hour: string }
+    _bounds: { north: number; south: number; east: number; west: number },
+    _forecastHours: number[],
+    _resolution: number,
+    _cycle: { id: string; time: Date; hour: string }
   ): Promise<GridPoint[][]> {
-    const gridPoints: GridPoint[][] = [];
-
-    // Generate lat/lon grid
-    const lats: number[] = [];
-    const lons: number[] = [];
-    for (let lat = bounds.south; lat <= bounds.north; lat += resolution) {
-      lats.push(Math.round(lat * 100) / 100);
-    }
-    for (let lon = bounds.west; lon <= bounds.east; lon += resolution) {
-      lons.push(Math.round(lon * 100) / 100);
-    }
-
-    // For each forecast hour, generate synthetic grid data
-    // based on climatological patterns and basic physics
-    // This provides reasonable estimates when NOMADS is unavailable
-    for (const fhour of forecastHours) {
-      const forecastTime = new Date(cycle.time.getTime() + fhour * 3600000);
-      const timeSlice: GridPoint[] = [];
-
-      for (const lat of lats) {
-        for (const lon of lons) {
-          const point = this.generateGridPoint(lat, lon, forecastTime, fhour);
-          timeSlice.push(point);
-        }
-      }
-
-      gridPoints.push(timeSlice);
-    }
-
-    return gridPoints;
-  }
-
-  /**
-   * Generate a grid point with climatological wind/wave estimates
-   * Uses basic atmospheric physics for reasonable baseline forecasts
-   *
-   * NOTE: In production, this would be replaced with actual NOMADS API calls.
-   * The current implementation provides physically-reasonable estimates based on:
-   * - Latitude-dependent trade wind patterns
-   * - Diurnal variation (sea breeze)
-   * - Fetch-based wave height estimation
-   */
-  private generateGridPoint(lat: number, lon: number, time: Date, forecastHour: number): GridPoint {
-    // Base wind from latitude (trade wind belts, westerlies)
-    let baseWindSpeed: number; // knots
-    let baseDirection: number; // degrees true
-
-    const absLat = Math.abs(lat);
-
-    if (absLat < 5) {
-      // ITCZ - light and variable
-      baseWindSpeed = 5 + Math.random() * 5;
-      baseDirection = Math.random() * 360;
-    } else if (absLat < 30) {
-      // Trade winds - NE in Northern Hemisphere, SE in Southern
-      baseWindSpeed = 12 + Math.random() * 8;
-      baseDirection = lat > 0 ? 45 + Math.random() * 30 : 135 + Math.random() * 30;
-    } else if (absLat < 60) {
-      // Westerlies
-      baseWindSpeed = 15 + Math.random() * 15;
-      baseDirection = 240 + Math.random() * 60;
-    } else {
-      // Polar easterlies
-      baseWindSpeed = 10 + Math.random() * 10;
-      baseDirection = 90 + Math.random() * 60;
-    }
-
-    // Add diurnal variation (stronger afternoon, weaker night)
-    const hourOfDay = time.getUTCHours();
-    const diurnalFactor = 1 + 0.15 * Math.sin((hourOfDay - 6) * Math.PI / 12);
-    baseWindSpeed *= diurnalFactor;
-
-    // Add forecast uncertainty growth (more uncertainty at longer forecast times)
-    const uncertaintyFactor = 1 + (forecastHour / 120) * 0.3;
-    baseWindSpeed *= uncertaintyFactor * (0.9 + Math.random() * 0.2);
-
-    // Calculate U and V components
-    const dirRad = (baseDirection * Math.PI) / 180;
-    const windSpeedMs = baseWindSpeed / MS_PER_KNOT;
-    const windU = -windSpeedMs * Math.sin(dirRad);
-    const windV = -windSpeedMs * Math.cos(dirRad);
-
-    // Estimate wave height from wind speed (Pierson-Moskowitz spectrum approximation)
-    // Hs = 0.21 * (U10^2) / g for fully developed sea
-    const fetchLimited = 0.6; // Assume partially developed sea
-    const waveHeight = fetchLimited * 0.21 * Math.pow(windSpeedMs, 2) / 9.81;
-    const wavePeriod = 0.8 * Math.sqrt(waveHeight * 9.81); // Simplified wave period
-
-    // Surface pressure (base 1013 hPa with latitude variation)
-    const basePressure = 1013 - 5 * Math.sin(absLat * Math.PI / 90);
-    const pressure = basePressure + (Math.random() - 0.5) * 10;
-
-    return {
-      latitude: lat,
-      longitude: lon,
-      time,
-      windU,
-      windV,
-      windSpeed: Math.round(baseWindSpeed * 10) / 10,
-      windDirection: Math.round(baseDirection) % 360,
-      pressure: Math.round(pressure * 10) / 10,
-      waveHeight: Math.round(waveHeight * 100) / 100,
-      wavePeriod: Math.round(wavePeriod * 10) / 10,
-      waveDirection: Math.round(baseDirection + 10) % 360, // Wave slightly offset from wind
-    };
+    this.logger.warn(
+      'NOMADS GRIB2 fetch/parse not implemented — gridded forecast unavailable, weather routing will be skipped'
+    );
+    return [];
   }
 
   /**
@@ -444,9 +356,12 @@ export class GribService {
     const resStr = resolution === 0.25 ? '0p25' : resolution === 0.5 ? '0p50' : '1p00';
     const fhr = String(forecastHour).padStart(3, '0');
 
+    // The 0.5° product uses the 'pgrb2full' file family; 0.25° and 1.0° use 'pgrb2'.
+    const pgrbType = resolution === 0.5 ? 'pgrb2full' : 'pgrb2';
+
     // NOMADS GFS filter URL - provides GRIB2 subsets
     const params = new URLSearchParams({
-      file: `gfs.t${cycle.hour}z.pgrb2.${resStr}.f${fhr}`,
+      file: `gfs.t${cycle.hour}z.${pgrbType}.${resStr}.f${fhr}`,
       lev_10_m_above_ground: 'on',
       lev_surface: 'on',
       lev_mean_sea_level: 'on',
@@ -462,6 +377,6 @@ export class GribService {
       dir: `/gfs.${date}/${cycle.hour}/atmos`,
     });
 
-    return `${this.config.nomadsBaseUrl}/cgi-bin/filter_gfs_${resStr}_deg.pl?${params.toString()}`;
+    return `${this.config.nomadsBaseUrl}/cgi-bin/filter_gfs_${resStr}.pl?${params.toString()}`;
   }
 }
