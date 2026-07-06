@@ -23,7 +23,8 @@
     "docker:down": "docker-compose -f tests/integration/docker-compose.yml down",
     "setup": "npm install && npm run setup:env && npm run docker:up",
     "setup:env": "node scripts/setup/env-setup.js",
-    "prepare": "husky"
+    "prepare": "husky",
+    "doctor": "npx react-doctor@latest"
   },
   "lint-staged": {
     "*.{ts,tsx,js,jsx,json,md,yml,yaml}": [
@@ -48,6 +49,7 @@
     "lint-staged": "^16.4.0",
     "nodemon": "^3.1.10",
     "prettier": "^3.6.2",
+    "react-doctor": "^0.2.9",
     "ts-jest": "^29.4.0",
     "typescript": "^5.8.3"
   },
@@ -90,8 +92,8 @@
     "@hono/node-server": "^1.19.13"
   },
   "optionalDependencies": {
-    "@rollup/rollup-linux-x64-musl": "4.53.2",
-    "@rollup/rollup-linux-x64-gnu": "4.53.2"
+    "@rollup/rollup-linux-x64-gnu": "4.53.2",
+    "@rollup/rollup-linux-x64-musl": "4.53.2"
   },
   "keywords": [],
   "author": "",
