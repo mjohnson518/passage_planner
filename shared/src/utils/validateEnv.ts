@@ -15,7 +15,7 @@ interface EnvRule {
   minLength?: number
   maxLength?: number
   format?: 'url' | 'email' | 'key'
-  protocol?: string
+  protocol?: string | string[]
   startsWith?: string
   description: string
   example?: string
@@ -60,13 +60,21 @@ const ENV_RULES: EnvRules = {
     whereToGet: 'https://app.supabase.com/project/YOUR_PROJECT/settings/api'
   },
   
-  SUPABASE_SERVICE_ROLE_KEY: {
+  SUPABASE_URL: {
+    required: true,
+    format: 'url',
+    protocol: 'https:',
+    description: 'Supabase project URL (server-side)',
+    whereToGet: 'https://app.supabase.com/project/YOUR_PROJECT/settings/api'
+  },
+
+  SUPABASE_SERVICE_KEY: {
     required: true,
     minLength: 20,
     description: 'Supabase service role key (server-side only)',
     whereToGet: 'https://app.supabase.com/project/YOUR_PROJECT/settings/api'
   },
-  
+
   // ==========================================================================
   // STRIPE BILLING (CRITICAL FOR REVENUE)
   // ==========================================================================
@@ -119,7 +127,7 @@ const ENV_RULES: EnvRules = {
   DATABASE_URL: {
     required: true,
     format: 'url',
-    protocol: 'postgresql:',
+    protocol: ['postgresql:', 'postgres:'],
     description: 'PostgreSQL database connection string',
     example: 'postgresql://user:password@localhost:5432/helmwise'
   },
@@ -127,7 +135,7 @@ const ENV_RULES: EnvRules = {
   REDIS_URL: {
     required: false,
     format: 'url',
-    protocol: 'redis:',
+    protocol: ['redis:', 'rediss:'],
     description: 'Redis cache connection string (optional — app degrades gracefully without it)',
     example: 'redis://localhost:6379'
   },
@@ -213,11 +221,14 @@ interface ValidationResult {
 /**
  * Validate a URL format
  */
-function isValidUrl(value: string, requiredProtocol?: string): boolean {
+function isValidUrl(value: string, requiredProtocol?: string | string[]): boolean {
   try {
     const url = new URL(value)
-    if (requiredProtocol && url.protocol !== requiredProtocol) {
-      return false
+    if (requiredProtocol) {
+      const allowed = Array.isArray(requiredProtocol) ? requiredProtocol : [requiredProtocol]
+      if (!allowed.includes(url.protocol)) {
+        return false
+      }
     }
     return true
   } catch {
@@ -293,7 +304,7 @@ function validateVariable(
       if (!isValidUrl(value, rule.protocol)) {
         errors.push(
           `❌ ${name} is not a valid URL` +
-          (rule.protocol ? ` with protocol ${rule.protocol}` : '') +
+          (rule.protocol ? ` with protocol ${Array.isArray(rule.protocol) ? rule.protocol.join(' or ') : rule.protocol}` : '') +
           `\n   Got: ${value}`
         )
       }
@@ -451,7 +462,7 @@ export function getSafeEnvInfo(): Record<string, string> {
     'JWT_SECRET',
     'STRIPE_SECRET_KEY',
     'STRIPE_WEBHOOK_SECRET',
-    'SUPABASE_SERVICE_ROLE_KEY',
+    'SUPABASE_SERVICE_KEY',
     'DATABASE_URL',
     'REDIS_URL'
   ]

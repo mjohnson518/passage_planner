@@ -117,8 +117,8 @@ export class GeocodingService {
     longitude: number,
   ): Promise<GeocodeResult | null> {
     const cacheKey = `geocode:rev:${latitude.toFixed(3)}:${longitude.toFixed(3)}`;
-    const cached = await this.cache.get<GeocodeResult | null>(cacheKey);
-    if (cached !== undefined) return cached;
+    const cached = await this.cache.get<GeocodeResult>(cacheKey);
+    if (cached !== null) return cached;
 
     try {
       const { data } = await this.http.get(

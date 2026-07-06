@@ -129,12 +129,20 @@ export function parseExpeditionCsv(
   // Sort by TWA in case the CSV wasn't ordered.
   const indices = twa.map((_, idx) => idx).sort((a, b) => twa[a] - twa[b]);
   const sortedTwa = indices.map((i) => twa[i]);
-  const sortedSpeeds = indices.map((i) => speeds[i]);
+  const rowSortedSpeeds = indices.map((i) => speeds[i]);
+
+  // Sort TWS columns ascending as well. bracket()/interpolation assume the
+  // tws array is ascending; an out-of-order header would otherwise silently
+  // produce wrong boat speeds. Reorder every speed row's columns by the same
+  // permutation so column i still corresponds to sortedTws[i].
+  const twsIndices = tws.map((_, idx) => idx).sort((a, b) => tws[a] - tws[b]);
+  const sortedTws = twsIndices.map((i) => tws[i]);
+  const sortedSpeeds = rowSortedSpeeds.map((row) => twsIndices.map((i) => row[i]));
 
   return {
     ok: true,
     polar: {
-      tws,
+      tws: sortedTws,
       twa: sortedTwa,
       speeds: sortedSpeeds,
     },

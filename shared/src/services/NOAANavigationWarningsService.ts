@@ -193,27 +193,67 @@ export class NOAANavigationWarningsService {
    * Fetch marine alerts from NWS Alerts API
    */
   private async fetchNWSMarineAlerts(bounds: GeographicBounds): Promise<NavigationWarning[]> {
-    // NWS API uses point-based queries, so we'll query for the center and filter
-    // For larger areas, we'd need to make multiple requests or use area codes
-
+    // NWS Alerts API is point-based (one NWS zone per query). A single center
+    // query misses warnings that are only active near a route endpoint or edge
+    // of the bounding box. To cover the whole area we sample multiple points —
+    // the four corners, the center, and the edge midpoints — then merge and
+    // dedupe by alert id. Missing coverage on a safety feed must never read as
+    // "no warnings".
     const centerLat = (bounds.north + bounds.south) / 2;
     const centerLon = (bounds.east + bounds.west) / 2;
 
-    // Query active marine alerts
-    const response = await this.httpClient.get<NWSAlertResponse>(this.NWS_ALERTS_API, {
-      params: {
-        point: `${centerLat},${centerLon}`,
-        status: 'actual',
-      },
-    });
+    const samplePoints: Array<{ lat: number; lon: number }> = [
+      { lat: centerLat, lon: centerLon },
+      { lat: bounds.north, lon: bounds.west },
+      { lat: bounds.north, lon: bounds.east },
+      { lat: bounds.south, lon: bounds.west },
+      { lat: bounds.south, lon: bounds.east },
+      { lat: bounds.north, lon: centerLon },
+      { lat: bounds.south, lon: centerLon },
+      { lat: centerLat, lon: bounds.west },
+      { lat: centerLat, lon: bounds.east },
+    ];
 
-    const marineAlerts = response.data.features.filter((feature) =>
-      this.MARINE_EVENTS.some((event) =>
-        feature.properties.event.toLowerCase().includes(event.toLowerCase())
+    // Query all sample points in parallel; a failure at one point must not
+    // suppress warnings found at another.
+    const settled = await Promise.allSettled(
+      samplePoints.map((p) =>
+        this.httpClient.get<NWSAlertResponse>(this.NWS_ALERTS_API, {
+          params: {
+            point: `${p.lat},${p.lon}`,
+            status: 'actual',
+          },
+        })
       )
     );
 
-    return marineAlerts.map((alert) => this.convertNWSAlertToWarning(alert));
+    const byId = new Map<string, NavigationWarning>();
+    let anySuccess = false;
+
+    for (const outcome of settled) {
+      if (outcome.status !== 'fulfilled') {
+        this.logger.warn({ reason: outcome.reason }, 'NWS marine alert point query failed');
+        continue;
+      }
+      anySuccess = true;
+      const marineAlerts = outcome.value.data.features.filter((feature) =>
+        this.MARINE_EVENTS.some((event) =>
+          feature.properties.event.toLowerCase().includes(event.toLowerCase())
+        )
+      );
+      for (const alert of marineAlerts) {
+        const warning = this.convertNWSAlertToWarning(alert);
+        byId.set(warning.id, warning);
+      }
+    }
+
+    if (!anySuccess) {
+      // Every point query failed — surface as an error to the caller rather
+      // than returning an empty (falsely reassuring) warning list.
+      throw new Error('All NWS marine alert point queries failed');
+    }
+
+    return Array.from(byId.values());
   }
 
   /**

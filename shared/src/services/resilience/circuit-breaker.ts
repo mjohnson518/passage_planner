@@ -28,24 +28,53 @@ export interface CircuitMetrics {
 
 export class CircuitBreakerFactory {
   private static breakers: Map<string, CircuitBreaker> = new Map();
+  // The live action each named breaker dispatches to. A named breaker is a
+  // shared, process-wide singleton (so its circuit state is shared across all
+  // callers), but the wrapped function must NOT be frozen to whichever instance
+  // created it first — otherwise later service instances (each with their own
+  // CacheManager/logger) would silently execute the first instance's bound
+  // method. We route every breaker through a stable dispatcher that calls the
+  // most-recently-registered action instead.
+  private static actions: Map<string, (...args: any[]) => Promise<any>> =
+    new Map();
   private static logger: Logger = pino({
     level: process.env.LOG_LEVEL || "info",
     ...loggerRedactOptions,
   });
 
   /**
-   * Create or retrieve a circuit breaker for a specific service
+   * Create or retrieve a circuit breaker for a specific service.
+   *
+   * NOTE: Breakers are keyed by `name` only and shared process-wide so that
+   * circuit state is shared. When a breaker already exists, its wrapped action
+   * is UPDATED to the newly-passed function so the latest instance's code (and
+   * its dependencies) runs, rather than a stale first-instance closure.
    */
   static create<T>(
     name: string,
     asyncFunction: (...args: any[]) => Promise<T>,
     options?: Partial<CircuitBreakerOptions>,
   ): CircuitBreaker {
+    // Always register the latest action for this name.
+    this.actions.set(name, asyncFunction);
+
     // Check if breaker already exists
     const existing = this.breakers.get(name);
     if (existing) {
       return existing;
     }
+
+    // Stable dispatcher: resolves the current action at fire time so a shared
+    // breaker never executes a stale instance's captured function.
+    const dispatcher = (...args: any[]): Promise<T> => {
+      const action = this.actions.get(name);
+      if (!action) {
+        return Promise.reject(
+          new Error(`No action registered for circuit breaker "${name}"`),
+        );
+      }
+      return action(...args) as Promise<T>;
+    };
 
     // Default settings as specified
     const defaultOptions: CircuitBreakerOptions = {
@@ -60,8 +89,8 @@ export class CircuitBreakerFactory {
 
     const finalOptions = { ...defaultOptions, ...options };
 
-    // Create new circuit breaker
-    const breaker = new CircuitBreaker(asyncFunction, {
+    // Create new circuit breaker wrapping the stable dispatcher.
+    const breaker = new CircuitBreaker(dispatcher, {
       timeout: finalOptions.timeout,
       errorThresholdPercentage: finalOptions.errorThresholdPercentage,
       resetTimeout: finalOptions.resetTimeout,
@@ -216,6 +245,7 @@ export class CircuitBreakerFactory {
    */
   static clearAll(): void {
     this.breakers.clear();
+    this.actions.clear();
   }
 }
 

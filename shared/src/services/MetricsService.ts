@@ -201,7 +201,7 @@ export class MetricsService {
         SELECT 
           s.tier,
           COUNT(DISTINCT u.user_id) as count
-        FROM usage_metrics u
+        FROM usage_events u
         JOIN subscriptions s ON u.user_id = s.user_id
         WHERE u.created_at >= NOW() - INTERVAL '30 days'
         GROUP BY s.tier
