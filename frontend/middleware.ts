@@ -1,9 +1,14 @@
 /**
  * CSRF Protection Middleware
  *
- * Implements multiple layers of CSRF protection:
- * 1. Origin/Referer header validation
- * 2. Double-submit cookie pattern
+ * Protects state-changing API routes using same-origin verification of the
+ * Origin / Referer headers. A cross-site attacker cannot forge these headers
+ * from a victim's browser, so a request whose Origin/Referer matches this
+ * deployment's own origin (or a configured allowed origin) is trusted.
+ *
+ * This replaces the previous double-submit-cookie scheme: no frontend code
+ * ever attached the x-csrf-token header, so every mutating request 403'd.
+ * Same-origin verification needs no client-side token plumbing.
  *
  * This middleware runs on all API routes to protect against CSRF attacks.
  */
@@ -13,14 +18,8 @@ import { NextRequest, NextResponse } from 'next/server';
 // Methods that require CSRF protection (state-changing operations)
 const PROTECTED_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'];
 
-// Cookie and header names
-const CSRF_COOKIE_NAME = 'csrf_token';
-const CSRF_HEADER_NAME = 'x-csrf-token';
-
-// Token validity duration (24 hours in milliseconds)
-const TOKEN_VALIDITY_MS = 24 * 60 * 60 * 1000;
-
-// Allowed origins for CSRF validation
+// Additional allowed origins for CSRF validation (beyond the request's own
+// origin, which is always trusted). Covers configured app URL + previews.
 const getAllowedOrigins = (): string[] => {
   const origins: string[] = [];
 
@@ -28,6 +27,9 @@ const getAllowedOrigins = (): string[] => {
   if (process.env.NEXT_PUBLIC_APP_URL) {
     origins.push(process.env.NEXT_PUBLIC_APP_URL);
   }
+
+  // Canonical production host
+  origins.push('https://helmwise.co');
 
   // Vercel preview deployments
   if (process.env.VERCEL_URL) {
@@ -45,69 +47,46 @@ const getAllowedOrigins = (): string[] => {
 };
 
 /**
- * Generate a cryptographically secure CSRF token
+ * Extract the origin (scheme://host[:port]) from an Origin or Referer value.
+ * Returns null when the value is absent or unparseable.
  */
-function generateCsrfToken(): string {
-  // Use crypto API for secure random values
-  const array = new Uint8Array(32);
-  crypto.getRandomValues(array);
-  const token = Array.from(array, (byte) => byte.toString(16).padStart(2, '0')).join('');
-  const timestamp = Date.now().toString(36);
-  return `${token}.${timestamp}`;
+function toOrigin(value: string | null): string | null {
+  if (!value) {
+    return null;
+  }
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Validate CSRF token format and freshness
- */
-function isValidToken(token: string): boolean {
-  if (!token || typeof token !== 'string') {
-    return false;
-  }
-
-  const parts = token.split('.');
-  if (parts.length !== 2) {
-    return false;
-  }
-
-  const [, timestampStr] = parts;
-  const timestamp = parseInt(timestampStr, 36);
-
-  if (isNaN(timestamp)) {
-    return false;
-  }
-
-  // Check if token is not expired
-  const now = Date.now();
-  return now - timestamp < TOKEN_VALIDITY_MS;
-}
-
-/**
- * Validate origin/referer against allowed origins
+ * Validate that the request originates from the same origin as this
+ * deployment (or a configured allowed origin). A forged cross-site request
+ * cannot set a matching Origin/Referer header.
  */
 function validateOrigin(request: NextRequest): boolean {
-  const origin = request.headers.get('origin');
-  const referer = request.headers.get('referer');
-  const allowedOrigins = getAllowedOrigins();
+  const requestOrigin = toOrigin(request.nextUrl.origin);
+  const origin = toOrigin(request.headers.get('origin'));
+  const referer = toOrigin(request.headers.get('referer'));
+  const source = origin ?? referer;
 
-  // In production, require a valid origin
-  if (process.env.NODE_ENV === 'production') {
-    if (!origin && !referer) {
-      return false;
-    }
+  const allowed = new Set(
+    getAllowedOrigins()
+      .map((o) => toOrigin(o))
+      .filter((o): o is string => o !== null),
+  );
+  if (requestOrigin) {
+    allowed.add(requestOrigin);
   }
 
-  // Check origin header
-  if (origin) {
-    return allowedOrigins.some((allowed) => origin === allowed || origin.startsWith(allowed));
+  // In production, require a usable Origin/Referer for mutating requests.
+  if (!source) {
+    return process.env.NODE_ENV === 'development';
   }
 
-  // Fall back to referer if origin is not present
-  if (referer) {
-    return allowedOrigins.some((allowed) => referer.startsWith(allowed));
-  }
-
-  // Allow in development without origin/referer (for tools like Postman)
-  return process.env.NODE_ENV === 'development';
+  return allowed.has(source);
 }
 
 /**
@@ -138,30 +117,12 @@ export async function middleware(request: NextRequest) {
 
   // GET, HEAD, OPTIONS are safe methods - no CSRF check needed
   if (!PROTECTED_METHODS.includes(request.method)) {
-    // For GET requests, set a CSRF token cookie if not present
-    const existingToken = request.cookies.get(CSRF_COOKIE_NAME)?.value;
-
-    if (!existingToken || !isValidToken(existingToken)) {
-      const response = NextResponse.next();
-      const newToken = generateCsrfToken();
-
-      response.cookies.set(CSRF_COOKIE_NAME, newToken, {
-        httpOnly: false, // Must be readable by JavaScript
-        secure: process.env.NODE_ENV === 'production',
-        sameSite: 'strict',
-        path: '/',
-        maxAge: TOKEN_VALIDITY_MS / 1000,
-      });
-
-      return response;
-    }
-
     return NextResponse.next();
   }
 
-  // For state-changing methods, validate CSRF protection
-
-  // 1. Validate origin/referer
+  // For state-changing methods, verify the request is same-origin.
+  // A cross-site attacker cannot forge a matching Origin/Referer header,
+  // so this alone defends against CSRF with no client-side token plumbing.
   if (!validateOrigin(request)) {
     if (process.env.NODE_ENV !== 'production') {
       // SECURITY: Origin/referer kept out of prod logs — never surface raw
@@ -176,53 +137,6 @@ export async function middleware(request: NextRequest) {
 
     return NextResponse.json(
       { error: 'CSRF validation failed: Invalid origin' },
-      { status: 403 }
-    );
-  }
-
-  // 2. Double-submit cookie validation
-  const cookieToken = request.cookies.get(CSRF_COOKIE_NAME)?.value;
-  const headerToken = request.headers.get(CSRF_HEADER_NAME);
-
-  // Check if both tokens are present
-  if (!cookieToken || !headerToken) {
-    if (process.env.NODE_ENV !== 'production') {
-      // eslint-disable-next-line no-console
-      console.warn('CSRF: Missing token', {
-        hasCookie: !!cookieToken,
-        hasHeader: !!headerToken,
-        path: pathname,
-      });
-    }
-
-    return NextResponse.json(
-      { error: 'CSRF validation failed: Missing token' },
-      { status: 403 }
-    );
-  }
-
-  // Check if tokens match
-  if (cookieToken !== headerToken) {
-    if (process.env.NODE_ENV !== 'production') {
-      // eslint-disable-next-line no-console
-      console.warn('CSRF: Token mismatch', { path: pathname });
-    }
-
-    return NextResponse.json(
-      { error: 'CSRF validation failed: Token mismatch' },
-      { status: 403 }
-    );
-  }
-
-  // Check if token is valid (proper format and not expired)
-  if (!isValidToken(cookieToken)) {
-    if (process.env.NODE_ENV !== 'production') {
-      // eslint-disable-next-line no-console
-      console.warn('CSRF: Invalid or expired token', { path: pathname });
-    }
-
-    return NextResponse.json(
-      { error: 'CSRF validation failed: Invalid or expired token' },
       { status: 403 }
     );
   }

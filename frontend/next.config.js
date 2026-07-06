@@ -63,12 +63,34 @@ const nextConfig = {
       "agents",
       "push",
       "passages",
+      // Premium/Pro + planner endpoints served only by the orchestrator.
+      // Without these prefixes the relative /api/* calls the pages make
+      // resolve to the Next origin and 404, silently locking paid features.
+      "profile",
+      "vessels",
+      "account",
+      "float-plan-contacts",
+      "anchorages",
+      "sat-comm",
+      "share",
+      "geocode",
+      "analytics",
+      "plan",
+      "passage-planning",
+      "auth",
     ];
 
     return proxied.map((prefix) => ({
       source: `/api/${prefix}/:path*`,
       destination: `${orchestratorUrl}/api/${prefix}/:path*`,
     }));
+  },
+
+  async redirects() {
+    return [
+      // Footer/legacy link points at /documentation; the real page is /docs.
+      { source: "/documentation", destination: "/docs", permanent: true },
+    ];
   },
 
   webpack: (config, { isServer }) => {

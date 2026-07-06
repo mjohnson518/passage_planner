@@ -32,8 +32,7 @@
       "react-dom",
       "jest",
       "leaflet",
-      "uuid",
-      "react-syntax-highlighter"
+      "uuid"
     ],
     "plugins": [
       {

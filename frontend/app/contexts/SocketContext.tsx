@@ -10,7 +10,6 @@ import {
   useCallback,
   useMemo,
 } from "react";
-import { io, Socket } from "socket.io-client";
 import { useAuth } from "./AuthContext";
 import { logger } from "../lib/logger";
 
@@ -44,8 +43,34 @@ interface SocketContextType {
 
 const SocketContext = createContext<SocketContextType | undefined>(undefined);
 
+/**
+ * Convert an http(s) orchestrator URL to a ws(s) WebSocket URL. The
+ * production orchestrator serves a raw `ws` WebSocketServer (not socket.io),
+ * so we speak the native WebSocket protocol and exchange plain JSON messages.
+ */
+function toWebSocketUrl(httpUrl: string, token?: string | null): string {
+  let wsBase = httpUrl;
+  if (wsBase.startsWith("https://")) {
+    wsBase = "wss://" + wsBase.slice("https://".length);
+  } else if (wsBase.startsWith("http://")) {
+    wsBase = "ws://" + wsBase.slice("http://".length);
+  }
+  wsBase = wsBase.replace(/\/$/, "");
+  // Pass the auth token as a query param so the server can associate the
+  // socket with a user without an extra round-trip (server ignores it today
+  // but this keeps the client forward-compatible with authenticated sockets).
+  if (token) {
+    wsBase += `/ws?token=${encodeURIComponent(token)}`;
+  } else {
+    wsBase += "/ws";
+  }
+  return wsBase;
+}
+
 export function SocketProvider({ children }: { children: ReactNode }) {
-  const { user } = useAuth();
+  const { session } = useAuth();
+  const accessToken = session?.access_token ?? null;
+
   const [connected, setConnected] = useState(false);
   const [agentStatuses, setAgentStatuses] = useState<
     Record<string, AgentStatus>
@@ -54,41 +79,17 @@ export function SocketProvider({ children }: { children: ReactNode }) {
     null,
   );
   const handlersRef = useRef<Set<(update: PlanningUpdate) => void>>(new Set());
-  const socketRef = useRef<Socket | null>(null);
+  const socketRef = useRef<WebSocket | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const attemptsRef = useRef(0);
+  const closedByUnmountRef = useRef(false);
 
   useEffect(() => {
-    const wsUrl =
+    closedByUnmountRef.current = false;
+
+    const httpUrl =
       process.env.NEXT_PUBLIC_ORCHESTRATOR_URL || "http://localhost:8080";
 
-    const socket = io(wsUrl, {
-      transports: ["websocket", "polling"],
-      reconnectionAttempts: 5,
-      reconnectionDelay: 2000,
-      timeout: 10000,
-      withCredentials: true,
-    });
-
-    socketRef.current = socket;
-
-    socket.on("connect", () => {
-      setConnected(true);
-    });
-
-    socket.on("disconnect", () => {
-      setConnected(false);
-    });
-
-    socket.on("connect_error", (error) => {
-      logger.error("Socket.IO connection error", { error: error.message });
-    });
-
-    socket.on("authenticated", () => {});
-
-    socket.on("authentication_error", () => {
-      logger.warn("Socket.IO authentication failed");
-    });
-
-    // Planning event handlers (matches server.ts orchestrator event forwarding)
     const handlePlanningUpdate = (update: PlanningUpdate) => {
       switch (update.type) {
         case "planning_started":
@@ -128,25 +129,101 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       handlersRef.current.forEach((handler) => handler(update));
     };
 
-    // The server emits planning updates as JSON messages on the 'message' event
-    // and structured updates on named events
-    socket.on("planning_update", handlePlanningUpdate);
-    socket.on("agent_status", handlePlanningUpdate);
-    socket.on("progress", handlePlanningUpdate);
+    const connect = () => {
+      if (closedByUnmountRef.current) {
+        return;
+      }
+
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(toWebSocketUrl(httpUrl, accessToken));
+      } catch (error: any) {
+        logger.error("WebSocket construction failed", {
+          error: error?.message,
+        });
+        scheduleReconnect();
+        return;
+      }
+
+      socketRef.current = socket;
+
+      socket.onopen = () => {
+        attemptsRef.current = 0;
+        setConnected(true);
+        // Send the auth token as the first message as well, for servers that
+        // authenticate via an initial frame rather than the query param.
+        if (accessToken) {
+          try {
+            socket.send(
+              JSON.stringify({ type: "authenticate", token: accessToken }),
+            );
+          } catch {
+            // Non-fatal: server may not require an auth frame.
+          }
+        }
+      };
+
+      socket.onmessage = (event) => {
+        try {
+          const update = JSON.parse(event.data) as PlanningUpdate;
+          if (update && typeof update.type === "string") {
+            handlePlanningUpdate(update);
+          }
+        } catch {
+          // Ignore non-JSON / keepalive frames.
+        }
+      };
+
+      socket.onerror = () => {
+        // The close handler drives reconnection; keep this quiet to avoid
+        // noisy logs on expected disconnects.
+        logger.warn("WebSocket error");
+      };
+
+      socket.onclose = () => {
+        setConnected(false);
+        socketRef.current = null;
+        scheduleReconnect();
+      };
+    };
+
+    const scheduleReconnect = () => {
+      if (closedByUnmountRef.current) {
+        return;
+      }
+      if (reconnectTimerRef.current) {
+        return;
+      }
+      attemptsRef.current += 1;
+      // Exponential backoff capped at 30s. No hard attempt cap — a mariner's
+      // live agent/status feed must keep trying to reconnect indefinitely.
+      const delay = Math.min(30000, 1000 * 2 ** Math.min(attemptsRef.current, 5));
+      reconnectTimerRef.current = setTimeout(() => {
+        reconnectTimerRef.current = null;
+        connect();
+      }, delay);
+    };
+
+    connect();
 
     return () => {
-      socket.off("connect");
-      socket.off("disconnect");
-      socket.off("connect_error");
-      socket.off("authenticated");
-      socket.off("authentication_error");
-      socket.off("planning_update", handlePlanningUpdate);
-      socket.off("agent_status", handlePlanningUpdate);
-      socket.off("progress", handlePlanningUpdate);
-      socket.disconnect();
+      closedByUnmountRef.current = true;
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      const socket = socketRef.current;
+      if (socket) {
+        socket.onopen = null;
+        socket.onmessage = null;
+        socket.onerror = null;
+        socket.onclose = null;
+        socket.close();
+      }
       socketRef.current = null;
+      setConnected(false);
     };
-  }, []);
+  }, [accessToken]);
 
   const subscribe = useCallback((handler: (update: PlanningUpdate) => void) => {
     handlersRef.current.add(handler);

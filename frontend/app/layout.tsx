@@ -32,12 +32,22 @@ const sourceSans = Source_Sans_3({
 })
 
 export const metadata: Metadata = {
-  metadataBase: new URL(process.env.NEXT_PUBLIC_APP_URL || 'https://helmwise.co'),
+  // Canonical production origin. Hardcoded (not env-derived) so canonical /
+  // og:url always resolve to the live host regardless of the deployment's
+  // NEXT_PUBLIC_APP_URL, which has previously pointed at a dead pages.dev host.
+  metadataBase: new URL('https://helmwise.co'),
   title: 'Helmwise - AI-Powered Sailing Passage Planning',
   description: 'Plan safer sailing passages with real-time weather routing, tidal predictions, and comprehensive safety briefings. AI agents orchestrate your perfect voyage.',
   manifest: '/manifest.json',
   alternates: {
     canonical: '/',
+  },
+  // Favicon / app icons. /icon.svg exists in public/ — reference it explicitly
+  // so browsers, bookmarks and iOS home-screen saves get a real icon.
+  icons: {
+    icon: [{ url: '/icon.svg', type: 'image/svg+xml' }],
+    shortcut: ['/icon.svg'],
+    apple: [{ url: '/icon.svg' }],
   },
   robots: {
     index: true,
@@ -57,20 +67,22 @@ export const metadata: Metadata = {
     type: 'website',
     locale: 'en_US',
     siteName: 'Helmwise',
+    url: 'https://helmwise.co',
     images: [
       {
-        url: '/og-image.png',
-        width: 1200,
-        height: 630,
+        // Same-origin asset that actually exists (no og-image.png shipped yet).
+        url: '/icon.svg',
+        width: 512,
+        height: 512,
         alt: 'Helmwise — AI-powered maritime passage planning',
       },
     ],
   },
   twitter: {
-    card: 'summary_large_image',
+    card: 'summary',
     title: 'Helmwise - AI-Powered Sailing Passage Planning',
     description: 'Plan safer sailing passages with real-time weather routing, tidal predictions, and comprehensive safety briefings.',
-    images: ['/og-image.png'],
+    images: ['/icon.svg'],
   },
 }
 
@@ -79,7 +91,8 @@ export const viewport: Viewport = {
   initialScale: 1,
   maximumScale: 5,
   viewportFit: 'cover',
-  themeColor: '#1a5f8c'
+  // Aligned with the --primary token (hsl(205 85% 28%) ≈ #0b5584).
+  themeColor: '#0b5584'
 }
 
 export default function RootLayout({

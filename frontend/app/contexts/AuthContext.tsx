@@ -132,17 +132,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           description: "Please check your email to verify your account.",
         });
 
-        // Create user profile
-        if (data.user) {
-          await fetch("/api/users/profile", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              userId: data.user.id,
-              email: data.user.email,
-            }),
-          });
-        }
+        // NOTE: the profile row is provisioned server-side (Supabase trigger /
+        // orchestrator on first authenticated request). The previous
+        // client-side POST /api/users/profile hit a nonexistent endpoint and
+        // its unchecked failure was silently swallowed on every signup, so it
+        // has been removed rather than left as dead, misleading code.
       } catch (error: any) {
         toast.error("Signup failed", { description: error.message });
         throw error;
