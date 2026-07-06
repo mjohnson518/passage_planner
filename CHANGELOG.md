@@ -10,7 +10,61 @@ Date format: `YYYY-MM-DD` (UTC).
 
 ## [Unreleased]
 
-Pre-launch production-readiness remediation.
+### Premium / Pro feature rollout (2026-05)
+
+17 of 20 originally-planned stages across phases **S** (Safety & Comms), **R** (Routing Intelligence), **V** (Vessel & Performance), **F** (Fleet & Ops), **D** (Discovery & Community). Deployment runbook + extension/env-var/cron checklists in `docs/PRODUCTION_DEPLOYMENT.md` (gitignored local-only ops reference).
+
+#### Added — Phase S (Safety & Communications)
+
+- **S3 push notifications** — Web Push subscription + topic preferences (`safety_alerts` / `weather_updates` / `passage_reminders` / `maintenance` / `marketing`). Backend `PushService` with VAPID HMAC, dead-subscription pruning on 410/404. `/account/notifications` page.
+- **S1 float plans** — emergency contacts (max 5/user DB-enforced) + pdfkit-generated PDF emailed to designated recipients. Two-page PDF with explicit "Helmwise does NOT automatically alert SAR" contract on page 2. `/account/contacts` page + planner "Send Float Plan" button.
+- **S4 share links** — public read-only `/p/[token]` URLs for shared passages. CSPRNG 32-char tokens, default 7d expiry (max 30d), `noindex` + `no-referrer` meta + `robots.txt` `Disallow: /p/`. Strict redaction strips MMSI/EPIRB/InReach/owner email/crew details.
+- **S2 sat-comm position reporting** — Garmin InReach / IridiumGo / YB Tracker / generic device webhook ingestion with HMAC-SHA256 verification. Off-route alarm (>5nm from planned route) → push (safety_alerts topic). `/account/devices` page; 90-day app-level position retention.
+
+#### Added — Phase R (Routing Intelligence)
+
+- **R1 multi-model weather comparison** — opt-in GFS / ECMWF / ICON model fan-out via Open-Meteo's `models=` param; per-variable spread classification (`agree` / `mild` / `divergent`); planner UI surfaces consensus + worst-case + per-model breakdown.
+- **R2 composite risk score** — single GO / CAUTION / NO-GO verdict with 0-100 aggregate + decomposed 5-category breakdown (weather 40% / depth 20% / hazards 20% / reserves 10% / crew 10%) + hard-fail list that bypasses weighted math. Pure module in `agents/safety/src/risk-score.ts` with 20-test coverage. **All-tier** (override of plan's Premium gate — safety floor).
+- **R3 multi-departure-time comparison** — `POST /api/plan/compare` accepts up to 3 candidate departures, runs `planPassage` for each in parallel via `Promise.allSettled`, ranks by status priority (GO > CAUTION > NO-GO) → aggregate score → earliest ETA. Hard Premium gate.
+- **R4 mid-passage re-plan + drift alerts** — `PassageDriftMonitor` cron every 6h re-scores saved passages within 72h against fresh Open-Meteo weather; ≥10pt score drop triggers push (weather_updates topic) + email. Redis SETNX distributed lock prevents double-execution; 24h per-passage dedup.
+
+#### Added — Phase V (Vessel & Performance)
+
+- **V4 chartplotter-native exports** — `passageToRTZ` (real ISO/IEC 17984 RTZ 1.0 schema for Raymarine / B&G / Simrad / Furuno), `passageToGarminGPX` (GPX with `gpxx` extensions — NOT FIT, which is a fitness format), `passageToOpenCPNGPX` (GPX with `opencpn` extensions). Format dropdown replaces single GPX button.
+- **V2 vessel maintenance** — `user_vessels` + `vessel_maintenance` tables with twin-interval semantics (`interval_hours` OR `interval_days`, whichever trips first). Daily `MaintenanceMonitor` cron with 7-day per-item dedup. New `maintenance` push topic. `/account/vessels` + `/account/vessels/[id]/maintenance` pages.
+- **V3 logbook** — append-only per-passage `logbook_entries` with 9 entry types and separate `occurred_at` / `recorded_at` for after-the-fact entries (critical for SAR review). 5-minute server-enforced typo-undo window; corrections after that require new entries (maritime tradition). pdfkit export via `LogbookPdfService`. Auto-seeds `departure` entry on `POST /api/passages`.
+- **V1 custom polars + polar-aware routing** — Expedition CSV parser + bilinear interpolation in `shared/src/services/PolarService.ts`. `vessel_polars` table with partial unique index "one active per vessel." Existing 540-line isochrone engine in `weather-routing.ts` was already real; V1 added the custom-polar pipeline. **Algorithmic upgrade:** `getBoatSpeed` TWA nearest-neighbor → linear-interpolated (real polars have 5° TWA cells; nearest-neighbor compounded step artifacts across isochrone iterations).
+
+#### Added — Phase F (Fleet & Operations, except F3)
+
+- **F2 API keys** — Stripe-style `hwk_<prefix>_<secret>` wire format, HMAC-SHA256 storage keyed by `API_KEY_SECRET` (falls back to `JWT_SECRET`), per-key Redis-backed daily rate limit (default 1000/day), soft-revoke via `revoked_at`. 10-keys-per-user DB trigger. `/account/api-keys` page with one-time secret modal. `/api-docs` page **shrunk from 782 → ~240 lines**, rendered data-driven from `lib/api-docs/endpoints.ts`. **Fixed:** the auth middleware queried the `api_keys` table for months while the table didn't exist — API-key auth silently 401'd every request.
+- **F1 crew certifications** — bimodal subject (`crew_user_id` for invited fleet members OR free-text `crew_name` for non-user crew). 15 cert_type enum (STCW BST/Advanced, USCG OUPV/Master, ENG1, CG-719K, first aid, GMDSS RRO/GOC, passport, visa, Yachtmaster, ICC, Powerboat L2, other). Plan request `crewIds: string[]` triggers expiry warnings appended to `safety.warnings` AND `summary.warnings` — **advisory only, never blocking**. Document URLs link-only (we don't host PDFs).
+- **F4 anchor watch** — `/anchor` page with accuracy-aware hysteresis (3 consecutive readings outside, `distance - accuracy > radius`). 880Hz Web Audio square-wave with 0.5s on/off pattern + `navigator.vibrate` (Android only — iOS Safari no-ops). Screen WakeLock. localStorage persistence. SVG swing-circle visualization. **All-tier** (override of plan's Pro gate — safety floor).
+
+#### Added — Phase D (Discovery & Community, partial)
+
+- **D3 provisioning calculator** — `/provisioning` page with climate-aware water math (drinking + cooking + hygiene × crew × days × 1.3 reserve) and activity-aware calorie math (light 2200 / active 3000 / heavy 3500 kcal/p/d). 17-item categorised checklist (water / food / galley / medical). localStorage "mark as packed" state survives sessions. Print-friendly CSS. All-tier.
+- **D1 anchorage notes** — community-knowledge layer with `anchorages` + `anchorage_notes` two-table design (author-only edit of aggregate fields prevents edit wars; notes append-mostly per contributor). PostGIS `GEOGRAPHY(POINT, 4326)` `GENERATED ALWAYS` column + GIST spatial index for `near me` queries; pg_trgm name search. Stale-content color coding (>6mo amber, >12mo red). Public read, authenticated insert.
+
+#### Added — Navigation refresh
+
+- `/account` index page listing all 9 account sub-pages with descriptions + tier badges.
+- Header navigation now includes public-discoverability links (`/anchorages`, `/anchor`, `/provisioning`).
+- Pricing page replaces deferred "Custom AI agents" Pro bullet with shipped features (Crew certification tracking, Sat-comm position reporting).
+
+#### Database migrations 015–023
+
+All idempotent (`CREATE ... IF NOT EXISTS`). Requires two new Postgres extensions (`pg_trgm` for migration 023, `pgcrypto` defensively for `gen_random_uuid()`). See `docs/PRODUCTION_DEPLOYMENT.md` v2 supplement section for the full runbook + smoke checks + tier matrix.
+
+#### Explicit deferrals
+
+- **F3 custom agent plugin sandbox** — 18-20d ringfenced future release; isolated-vm runtime, agent registry, Monaco editor UI, marketplace stub, security review. Pricing page bullet removed; copy now honest.
+- **D2 marina booking (DockWa)** — blocked on partner API access discussions.
+- **D4 customs / immigration pre-filing (eAPIS)** — US-only with heavy regulatory exposure; form-only without official API submission has limited deliverable value.
+
+---
+
+## [Pre-rollout] Pre-launch production-readiness remediation
 
 ### Fixed
 
