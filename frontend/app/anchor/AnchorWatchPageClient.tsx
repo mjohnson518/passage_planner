@@ -138,6 +138,12 @@ export default function AnchorWatchPageClient() {
     typeof window !== "undefined" ? "geolocation" in navigator : true,
   );
   const [permissionDenied, setPermissionDenied] = useState<boolean>(false);
+  // Audio can only be unlocked from a user gesture; if it stays suspended the
+  // drag alarm would be silent, so we surface a visible warning.
+  const [audioBlocked, setAudioBlocked] = useState<boolean>(false);
+  // Set when the GPS repeatedly fails (POSITION_UNAVAILABLE / TIMEOUT) so the
+  // "watching" UI can't look healthy while the position is actually stale.
+  const [gpsDegraded, setGpsDegraded] = useState<boolean>(false);
 
   // Radius is the idle-mode picker value; restored from persisted anchor.
   const [radius, setRadius] = useState<number>(
@@ -168,6 +174,7 @@ export default function AnchorWatchPageClient() {
   const beepIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const consecutiveOutsideRef = useRef<number>(0);
+  const consecutiveGpsErrorsRef = useRef<number>(0);
 
   // ---- persist anchor changes ----
   useEffect(() => {
@@ -180,14 +187,59 @@ export default function AnchorWatchPageClient() {
   }, [anchor]);
 
   // ---- audio alarm primitives ----
-  const startAlarm = useCallback(() => {
-    if (typeof window === "undefined") return;
-    if (audioCtxRef.current) return; // already alarming
+  // The AudioContext is created and unlocked during the "Drop anchor" tap
+  // (see unlockAudio) and kept alive in audioCtxRef for the whole watch, so
+  // the alarm can sound later from the non-gesture geolocation callback.
+  const ensureAudioContext = useCallback((): AudioContext | null => {
+    if (audioCtxRef.current) return audioCtxRef.current;
+    if (typeof window === "undefined") return null;
     try {
       const AudioCtxCtor =
         (window as unknown as { webkitAudioContext?: typeof AudioContext })
           .webkitAudioContext ?? window.AudioContext;
-      const ctx = new AudioCtxCtor();
+      audioCtxRef.current = new AudioCtxCtor();
+    } catch (err) {
+      logger.error("Failed to create audio context", { error: String(err) });
+      return null;
+    }
+    return audioCtxRef.current;
+  }, []);
+
+  // Must be called from inside a user gesture. iOS Safari (and other
+  // autoplay-restricted browsers) start the context suspended and only allow
+  // resume() from a gesture; playing a near-silent buffer fully unlocks the
+  // pipeline so a later alarm actually makes sound.
+  const unlockAudio = useCallback(async () => {
+    const ctx = ensureAudioContext();
+    if (!ctx) {
+      setAudioBlocked(true);
+      return;
+    }
+    try {
+      if (ctx.state === "suspended") await ctx.resume();
+      const buffer = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(ctx.destination);
+      src.start(0);
+      setAudioBlocked(ctx.state !== "running");
+    } catch (err) {
+      logger.warn("Audio unlock failed", { error: String(err) });
+      setAudioBlocked(true);
+    }
+  }, [ensureAudioContext]);
+
+  const startAlarm = useCallback(() => {
+    if (typeof window === "undefined") return;
+    if (oscillatorRef.current) return; // already alarming
+    const ctx = ensureAudioContext();
+    if (!ctx) return;
+    try {
+      // Best-effort resume; if it stays suspended (context wasn't unlocked in
+      // a gesture) we flag audioBlocked so the UI warns the alarm may be mute.
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => setAudioBlocked(true));
+      }
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.frequency.value = TONE_FREQ_HZ;
@@ -196,9 +248,9 @@ export default function AnchorWatchPageClient() {
       gain.connect(ctx.destination);
       gain.gain.value = 0;
       osc.start();
-      audioCtxRef.current = ctx;
       oscillatorRef.current = osc;
       gainRef.current = gain;
+      setAudioBlocked(ctx.state !== "running");
 
       // 0.5s on / 0.5s off pattern via gain modulation. Square-wave tone at
       // 50% gain is loud enough to wake; well under the 1.0 hard-clip ceiling.
@@ -214,8 +266,10 @@ export default function AnchorWatchPageClient() {
     } catch (err) {
       logger.error("Failed to start alarm", { error: String(err) });
     }
-  }, []);
+  }, [ensureAudioContext]);
 
+  // Stop the tone but KEEP the (unlocked) context so a re-alarm within the
+  // same watch can sound without another gesture.
   const stopAlarm = useCallback(() => {
     if (beepIntervalRef.current) {
       clearInterval(beepIntervalRef.current);
@@ -225,14 +279,23 @@ export default function AnchorWatchPageClient() {
       oscillatorRef.current?.stop();
       oscillatorRef.current?.disconnect();
       gainRef.current?.disconnect();
+    } catch {
+      // ignore stop errors
+    }
+    oscillatorRef.current = null;
+    gainRef.current = null;
+    if ("vibrate" in navigator) navigator.vibrate(0);
+  }, []);
+
+  // Fully tear down the context (end of watch / unmount).
+  const closeAudio = useCallback(() => {
+    try {
       audioCtxRef.current?.close();
     } catch {
       // ignore close errors
     }
-    oscillatorRef.current = null;
-    gainRef.current = null;
     audioCtxRef.current = null;
-    if ("vibrate" in navigator) navigator.vibrate(0);
+    setAudioBlocked(false);
   }, []);
 
   // ---- wake lock (best-effort; many browsers don't support it) ----
@@ -272,8 +335,12 @@ export default function AnchorWatchPageClient() {
     }
 
     consecutiveOutsideRef.current = 0;
+    consecutiveGpsErrorsRef.current = 0;
     watchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => {
+        // A fresh fix clears any degraded state.
+        consecutiveGpsErrorsRef.current = 0;
+        setGpsDegraded(false);
         const reading: PositionReading = {
           lat: pos.coords.latitude,
           lon: pos.coords.longitude,
@@ -307,7 +374,16 @@ export default function AnchorWatchPageClient() {
         dispatch({ type: "positionReading", reading, alarming: triggerAlarm });
       },
       (err) => {
-        if (err.code === err.PERMISSION_DENIED) setPermissionDenied(true);
+        if (err.code === err.PERMISSION_DENIED) {
+          setPermissionDenied(true);
+        } else {
+          // POSITION_UNAVAILABLE (2) / TIMEOUT (3): the watch can silently
+          // stop producing fixes overnight. After a couple of consecutive
+          // failures, flag the watch as degraded so the "watching" UI can't
+          // keep showing a reassuring green state over a stale position.
+          consecutiveGpsErrorsRef.current += 1;
+          if (consecutiveGpsErrorsRef.current >= 2) setGpsDegraded(true);
+        }
         logger.warn("watchPosition error", {
           code: err.code,
           message: err.message,
@@ -332,9 +408,10 @@ export default function AnchorWatchPageClient() {
   useEffect(() => {
     return () => {
       stopAlarm();
+      closeAudio();
       releaseWakeLock();
     };
-  }, [stopAlarm, releaseWakeLock]);
+  }, [stopAlarm, closeAudio, releaseWakeLock]);
 
   // ---- one-shot current position helper for "drop anchor" ----
   const getCurrentPosition = useCallback(() => {
@@ -348,6 +425,10 @@ export default function AnchorWatchPageClient() {
   }, []);
 
   const handleDropAnchor = async () => {
+    // Unlock audio synchronously inside this tap so the drag alarm can sound
+    // later from the (non-gesture) geolocation callback. Fire-and-forget: the
+    // resume() is initiated within the gesture even though it resolves async.
+    void unlockAudio();
     try {
       const pos = await getCurrentPosition();
       const newAnchor: AnchorState = {
@@ -357,6 +438,8 @@ export default function AnchorWatchPageClient() {
         droppedAt: Date.now(),
       };
       consecutiveOutsideRef.current = 0;
+      consecutiveGpsErrorsRef.current = 0;
+      setGpsDegraded(false);
       dispatch({ type: "dropAnchor", anchor: newAnchor });
       await acquireWakeLock();
     } catch (err) {
@@ -368,8 +451,11 @@ export default function AnchorWatchPageClient() {
 
   const handleWeighAnchor = async () => {
     stopAlarm();
+    closeAudio();
     await releaseWakeLock();
     consecutiveOutsideRef.current = 0;
+    consecutiveGpsErrorsRef.current = 0;
+    setGpsDegraded(false);
     dispatch({ type: "weighAnchor" });
   };
 
@@ -383,6 +469,17 @@ export default function AnchorWatchPageClient() {
   const distance = current?.distanceFromAnchorM ?? null;
   const accuracy = current?.accuracyM ?? null;
 
+  // The alarm subtracts GPS accuracy from the measured distance. When accuracy
+  // is a large fraction of the radius, the boat can drag well past the circle
+  // without the conservative distance ever exceeding it — i.e. the alarm can
+  // become mathematically impossible. Warn loudly rather than show a calm
+  // "watching" state the user can't trust.
+  const poorAccuracy =
+    status !== "idle" &&
+    accuracy !== null &&
+    anchor !== null &&
+    accuracy > 0.5 * anchor.radiusMeters;
+
   return (
     <>
       <Header />
@@ -393,6 +490,54 @@ export default function AnchorWatchPageClient() {
           {!supported && <GeolocationUnsupportedBanner />}
 
           {permissionDenied && <PermissionDeniedBanner />}
+
+          {gpsDegraded && status !== "idle" && (
+            <div
+              role="alert"
+              className="rounded-md border border-destructive/60 bg-destructive/10 p-4"
+            >
+              <p className="font-semibold text-destructive">
+                GPS signal lost — watch degraded
+              </p>
+              <p className="text-sm text-muted-foreground mt-1">
+                Your device has stopped returning position fixes. The displayed
+                position may be stale and drag may go undetected. Check that
+                location services have a clear sky view and keep this tab in the
+                foreground.
+              </p>
+            </div>
+          )}
+
+          {poorAccuracy && (
+            <div
+              role="alert"
+              className="rounded-md border border-warning/60 bg-warning/10 p-4"
+            >
+              <p className="font-semibold text-warning">
+                GPS accuracy too low for this radius
+              </p>
+              <p className="text-sm text-muted-foreground mt-1">
+                Position accuracy (±{accuracy?.toFixed(0)} m) is large relative
+                to your {anchor?.radiusMeters} m swing radius, so the drag alarm
+                may not trigger reliably. Increase the radius or move to a spot
+                with a clearer sky view before relying on the watch.
+              </p>
+            </div>
+          )}
+
+          {audioBlocked && status !== "idle" && (
+            <div
+              role="alert"
+              className="rounded-md border border-warning/60 bg-warning/10 p-4"
+            >
+              <p className="font-semibold text-warning">Audio may be blocked</p>
+              <p className="text-sm text-muted-foreground mt-1">
+                This browser hasn&apos;t allowed the alarm sound to start. Tap
+                &quot;Weigh anchor&quot; then &quot;Drop anchor&quot; again to
+                re-enable audio, and keep this tab in the foreground.
+              </p>
+            </div>
+          )}
 
           {/* Status hero */}
           <StatusHero

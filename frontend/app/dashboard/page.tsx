@@ -27,6 +27,8 @@ import {
   RecentPassagesCard,
   type RecentPassage,
 } from "./_components/RecentPassagesCard";
+import { authedFetch } from "../lib/apiClient";
+import { logger } from "../lib/logger";
 
 interface DashboardStats {
   totalPassages: number;
@@ -104,6 +106,61 @@ const DEMO_STATS: DashboardStats = {
   avgDuration: 16.5,
 };
 
+const EMPTY_STATS: DashboardStats = {
+  totalPassages: 0,
+  totalDistance: 0,
+  avgDuration: 0,
+};
+
+// Map the orchestrator's recent-passage shape (snake_case) onto the card's
+// RecentPassage. Tolerant of partial rows so a malformed record can't blank
+// the whole list.
+function toRecentPassage(p: Record<string, unknown>): RecentPassage {
+  const status = String(p.status ?? "planned");
+  return {
+    id: String(p.id ?? ""),
+    departure: String(p.departure ?? ""),
+    destination: String(p.destination ?? ""),
+    date: String(p.departure_date ?? p.date ?? p.created_at ?? ""),
+    status:
+      status === "completed" || status === "in-progress"
+        ? (status as RecentPassage["status"])
+        : "planned",
+    distance: Number(p.distance_nm ?? p.distance ?? 0),
+  };
+}
+
+// Fetch the authenticated user's real dashboard data. Any failure degrades to
+// an empty state — never to fabricated passages/stats.
+async function loadRealDashboard(): Promise<{
+  recentPassages: RecentPassage[];
+  stats: DashboardStats;
+}> {
+  const [passages, stats] = await Promise.all([
+    authedFetch("/api/passages/recent")
+      .then((r) => (r.ok ? r.json() : []))
+      .catch(() => []),
+    authedFetch("/api/dashboard/stats")
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+  ]);
+
+  const recentPassages = Array.isArray(passages)
+    ? passages.map(toRecentPassage)
+    : [];
+
+  return {
+    recentPassages,
+    stats: stats
+      ? {
+          totalPassages: Number(stats.totalPassages ?? 0),
+          totalDistance: Number(stats.totalDistance ?? 0),
+          avgDuration: Number(stats.avgDuration ?? 0),
+        }
+      : EMPTY_STATS,
+  };
+}
+
 export default function DashboardPage() {
   const { user } = useAuth();
   const { push } = useRouter();
@@ -135,38 +192,45 @@ export default function DashboardPage() {
         },
       });
     } else if (user) {
-      // Load real user data
+      // Load the user's REAL dashboard data. Show the display name immediately;
+      // real passages/stats populate when the fetch resolves. On any failure we
+      // fall back to an empty state (handled inside loadRealDashboard) — never
+      // to fabricated passages or stats.
       dispatch({
         type: "loaded",
         value: {
           isDemoMode: demoMode,
           displayName: user.email?.split("@")[0] || "Captain",
-          recentPassages: [
-            {
-              id: "1",
-              departure: "Boston, MA",
-              destination: "Portland, ME",
-              date: "2024-01-15",
-              status: "completed",
-              distance: 98,
-            },
-            {
-              id: "2",
-              departure: "Newport, RI",
-              destination: "Block Island",
-              date: "2024-01-20",
-              status: "planned",
-              distance: 45,
-            },
-          ],
-          stats: {
-            totalPassages: 12,
-            totalDistance: 1234,
-            avgDuration: 18.5,
-          },
-          isLoading: false,
         },
       });
+
+      let cancelled = false;
+      loadRealDashboard()
+        .then(({ recentPassages, stats }) => {
+          if (cancelled) return;
+          dispatch({
+            type: "loaded",
+            value: { recentPassages, stats, isLoading: false },
+          });
+        })
+        .catch((error) => {
+          logger.error("Failed to load dashboard data", {
+            error: String(error),
+          });
+          if (cancelled) return;
+          dispatch({
+            type: "loaded",
+            value: {
+              recentPassages: [],
+              stats: EMPTY_STATS,
+              isLoading: false,
+            },
+          });
+        });
+
+      return () => {
+        cancelled = true;
+      };
     }
   }, [user, push]);
 
@@ -232,7 +296,7 @@ export default function DashboardPage() {
               <Anchor className="h-6 w-6 text-primary-foreground" />
             </div>
             <div>
-              <h1 className="text-3xl font-bold tracking-tight font-display">
+              <h1 className="font-display text-3xl md:text-4xl font-bold tracking-tight">
                 Welcome back,{" "}
                 <span className="text-gradient">{displayName}</span>
               </h1>

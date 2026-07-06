@@ -9,11 +9,12 @@ import { Button } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
 import { useAuth } from "../../contexts/AuthContext";
 import { logger } from "../../lib/logger";
+import { authedFetch } from "../../lib/apiClient";
 
 type DeleteStage = "idle" | "confirm" | "deleting";
 
 function AccountPrivacyContent() {
-  const { user, session, signOut } = useAuth();
+  const { user, signOut } = useAuth();
   const { replace } = useRouter();
   const [exporting, setExporting] = useState(false);
   const [deleteStage, setDeleteStage] = useState<DeleteStage>("idle");
@@ -26,14 +27,12 @@ function AccountPrivacyContent() {
     accountEmail.length > 0;
 
   const handleExport = async () => {
-    if (!session?.access_token) return;
     setExporting(true);
     setError(null);
     try {
-      const res = await fetch("/api/user/data-export", {
+      const res = await authedFetch("/api/user/data-export", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${session.access_token}`,
           "Content-Type": "application/json",
         },
       });
@@ -60,7 +59,6 @@ function AccountPrivacyContent() {
   };
 
   const handleDelete = async () => {
-    if (!session?.access_token) return;
     if (!confirmMatches) {
       setError("Email does not match your account email.");
       return;
@@ -68,10 +66,9 @@ function AccountPrivacyContent() {
     setDeleteStage("deleting");
     setError(null);
     try {
-      const res = await fetch("/api/user/delete", {
+      const res = await authedFetch("/api/user/delete", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${session.access_token}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ confirmEmail: confirmEmail.trim() }),

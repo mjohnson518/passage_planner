@@ -12,6 +12,7 @@ import { Progress } from "../components/ui/progress";
 import { Button } from "../components/ui/button";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
+import { authedFetch } from "../lib/apiClient";
 
 interface OnboardingData {
   boatName?: string;
@@ -78,10 +79,11 @@ export default function OnboardingClient() {
 
   const handleComplete = async () => {
     try {
-      // Save onboarding data to profile
-      const response = await fetch("/api/user/profile", {
+      // Save onboarding data to profile. Must round-trip successfully BEFORE
+      // proceeding — the vessel data collected here is otherwise lost. Uses the
+      // real PUT /api/profile route (not the nonexistent /api/user/profile).
+      const response = await authedFetch("/api/profile", {
         method: "PUT",
-        credentials: "include",
         headers: {
           "Content-Type": "application/json",
         },
@@ -100,21 +102,24 @@ export default function OnboardingClient() {
         throw new Error("Failed to save profile");
       }
 
-      // Track onboarding completion
-      await fetch("/api/analytics/track", {
-        method: "POST",
-        credentials: "include",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          event: "onboarding_completed",
-          properties: {
-            sailing_experience: onboardingData.sailingExperience,
-            boat_type: onboardingData.boatType,
+      // Track onboarding completion (best-effort — never blocks completion).
+      try {
+        await authedFetch("/api/analytics/track", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
           },
-        }),
-      });
+          body: JSON.stringify({
+            event: "onboarding_completed",
+            properties: {
+              sailing_experience: onboardingData.sailingExperience,
+              boat_type: onboardingData.boatType,
+            },
+          }),
+        });
+      } catch {
+        // analytics is non-critical
+      }
 
       toast.success("Welcome aboard! Your profile has been set up.");
       push("/dashboard");
@@ -125,10 +130,9 @@ export default function OnboardingClient() {
 
   const handleSkip = async () => {
     try {
-      // Mark onboarding as skipped
-      await fetch("/api/user/profile", {
+      // Mark onboarding as skipped against the real profile route.
+      const response = await authedFetch("/api/profile", {
         method: "PUT",
-        credentials: "include",
         headers: {
           "Content-Type": "application/json",
         },
@@ -137,9 +141,12 @@ export default function OnboardingClient() {
           onboarding_skipped: true,
         }),
       });
-
+      if (!response.ok) {
+        throw new Error("Failed to save profile");
+      }
       push("/dashboard");
     } catch (error) {
+      toast.error("Couldn't save just now — you can finish setup later.");
       push("/dashboard");
     }
   };

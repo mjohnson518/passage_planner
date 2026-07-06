@@ -36,201 +36,39 @@ import {
 } from "lucide-react";
 import type { Passage } from "@/types/shared";
 import { logger } from "../../lib/logger";
+import { authedFetch } from "../../lib/apiClient";
 import { RouteTab } from "./_components/RouteTab";
 import { WeatherTab } from "./_components/WeatherTab";
 import { TidesTab } from "./_components/TidesTab";
-
-// Mock data for demonstration
-const mockPassage: Passage = {
-  id: "1",
-  userId: "user1",
-  boatId: "boat1",
-  name: "Boston to Portland Summer Cruise",
-  departure: {
-    name: "Boston Harbor",
-    coordinates: { lat: 42.3601, lng: -71.0589 },
-    facilities: ["fuel", "water", "provisions"],
-    vhfChannel: 16,
-  },
-  destination: {
-    name: "Portland Harbor",
-    coordinates: { lat: 43.6591, lng: -70.2568 },
-    facilities: ["fuel", "water", "customs"],
-    vhfChannel: 16,
-  },
-  waypoints: [
-    {
-      id: "1",
-      name: "Gloucester",
-      coordinates: { lat: 42.6159, lng: -70.662 },
-      type: "marina",
-    },
-    {
-      id: "2",
-      name: "Isles of Shoals",
-      coordinates: { lat: 42.9869, lng: -70.6231 },
-      type: "anchorage",
-    },
-  ],
-  departureTime: new Date("2024-07-15T08:00:00"),
-  estimatedArrivalTime: new Date("2024-07-16T00:00:00"),
-  distance: 98,
-  estimatedDuration: 16,
-  weather: [
-    {
-      startTime: new Date("2024-07-15T08:00:00"),
-      endTime: new Date("2024-07-15T14:00:00"),
-      location: { lat: 42.45, lng: -70.85 },
-      wind: { direction: 225, speed: 12, gusts: 18 },
-      waves: { height: 1.2, period: 6, direction: 200 },
-      visibility: 10,
-      precipitation: 0,
-      pressure: 1018,
-      temperature: 22,
-    },
-    {
-      startTime: new Date("2024-07-15T14:00:00"),
-      endTime: new Date("2024-07-15T20:00:00"),
-      location: { lat: 42.8, lng: -70.65 },
-      wind: { direction: 240, speed: 15, gusts: 22 },
-      waves: { height: 1.5, period: 7, direction: 210 },
-      visibility: 8,
-      precipitation: 0,
-      pressure: 1016,
-      temperature: 24,
-    },
-    {
-      startTime: new Date("2024-07-15T20:00:00"),
-      endTime: new Date("2024-07-16T00:00:00"),
-      location: { lat: 43.3, lng: -70.45 },
-      wind: { direction: 250, speed: 10, gusts: 15 },
-      waves: { height: 1.0, period: 5, direction: 220 },
-      visibility: 12,
-      precipitation: 0,
-      pressure: 1017,
-      temperature: 20,
-    },
-  ],
-  tides: [
-    {
-      location: "Boston Harbor",
-      coordinates: { lat: 42.3601, lng: -71.0589 },
-      type: "high",
-      time: new Date("2024-07-15T06:30:00"),
-      height: 3.2,
-      current: { speed: 0.5, direction: 45 },
-    },
-    {
-      location: "Boston Harbor",
-      coordinates: { lat: 42.3601, lng: -71.0589 },
-      type: "low",
-      time: new Date("2024-07-15T12:45:00"),
-      height: 0.3,
-      current: { speed: 1.2, direction: 225 },
-    },
-    {
-      location: "Portsmouth Harbor",
-      coordinates: { lat: 43.0718, lng: -70.7626 },
-      type: "high",
-      time: new Date("2024-07-15T07:15:00"),
-      height: 2.9,
-      current: { speed: 0.8, direction: 60 },
-    },
-    {
-      location: "Portsmouth Harbor",
-      coordinates: { lat: 43.0718, lng: -70.7626 },
-      type: "low",
-      time: new Date("2024-07-15T13:30:00"),
-      height: 0.4,
-      current: { speed: 1.5, direction: 240 },
-    },
-    {
-      location: "Portland Harbor",
-      coordinates: { lat: 43.6591, lng: -70.2568 },
-      type: "high",
-      time: new Date("2024-07-15T07:45:00"),
-      height: 3.0,
-      current: { speed: 0.6, direction: 50 },
-    },
-    {
-      location: "Portland Harbor",
-      coordinates: { lat: 43.6591, lng: -70.2568 },
-      type: "low",
-      time: new Date("2024-07-15T14:00:00"),
-      height: 0.2,
-      current: { speed: 1.0, direction: 230 },
-    },
-  ],
-  route: [
-    {
-      from: { lat: 42.3601, lng: -71.0589 },
-      to: { lat: 42.6159, lng: -70.662 },
-      bearing: 45,
-      distance: 26,
-      estimatedSpeed: 6,
-      estimatedTime: 4.3,
-    },
-    {
-      from: { lat: 42.6159, lng: -70.662 },
-      to: { lat: 42.9869, lng: -70.6231 },
-      bearing: 15,
-      distance: 25,
-      estimatedSpeed: 6,
-      estimatedTime: 4.2,
-    },
-    {
-      from: { lat: 42.9869, lng: -70.6231 },
-      to: { lat: 43.6591, lng: -70.2568 },
-      bearing: 5,
-      distance: 47,
-      estimatedSpeed: 6,
-      estimatedTime: 7.8,
-    },
-  ],
-  safety: {
-    vhfChannels: [16, 9, 13],
-    emergencyContacts: [],
-    nearestSafeHarbors: [],
-    navigationWarnings: ["Lobster pots near Isles of Shoals"],
-  },
-  preferences: {
-    maxWindSpeed: 25,
-    maxWaveHeight: 2,
-    avoidNight: true,
-    preferMotoring: false,
-    comfortLevel: "cruising",
-  },
-  status: "planned",
-  createdAt: new Date(),
-  updatedAt: new Date(),
-};
 
 export default function PassageDetailPage() {
   const params = useParams();
   const router = useRouter();
   const [showExportDialog, setShowExportDialog] = useState(false);
 
-  const { data: passage = null, isLoading: loading } = useQuery<Passage>({
+  const {
+    data: passage = null,
+    isLoading: loading,
+    isError,
+    refetch,
+  } = useQuery<Passage>({
     queryKey: ["passage-detail", params.id],
+    retry: false,
     queryFn: async () => {
-      try {
-        const apiUrl =
-          process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
-        const response = await fetch(`${apiUrl}/api/passages/${params.id}`);
+      // Owner-scoped fetch through the authed proxy (Bearer + cookie). On any
+      // failure we surface an explicit error — NEVER fabricated route/tide/
+      // safety data on a navigation page.
+      const response = await authedFetch(`/api/passages/${params.id}`);
 
-        if (!response.ok) {
-          throw new Error("Failed to fetch passage");
-        }
-
-        return (await response.json()) as Passage;
-      } catch (error) {
+      if (!response.ok) {
         logger.error("Failed to fetch passage detail", {
-          error: String(error),
+          status: response.status,
           passageId: String(params.id),
         });
-        // Fallback to mock data for now
-        return mockPassage;
+        throw new Error(`Failed to fetch passage (${response.status})`);
       }
+
+      return (await response.json()) as Passage;
     },
   });
 
@@ -245,10 +83,33 @@ export default function PassageDetailPage() {
     );
   }
 
-  if (!passage) {
+  if (isError || !passage) {
     return (
-      <div className="container mx-auto px-4 py-8">
-        <p>Passage not found</p>
+      <div className="container mx-auto px-4 py-16 max-w-lg">
+        <Card className="border-destructive/40">
+          <CardContent className="p-8 text-center space-y-4">
+            <AlertTriangle className="h-10 w-10 text-destructive mx-auto" />
+            <div>
+              <h1 className="text-xl font-semibold mb-1">
+                Couldn&apos;t load this passage
+              </h1>
+              <p className="text-sm text-muted-foreground">
+                We couldn&apos;t retrieve this passage. It may have been deleted,
+                or you may not have access to it. No passage data is shown rather
+                than risk displaying incorrect route, tide, or safety
+                information.
+              </p>
+            </div>
+            <div className="flex gap-2 justify-center">
+              <Button variant="outline" onClick={() => refetch()}>
+                Try again
+              </Button>
+              <Button onClick={() => router.push("/passages")}>
+                Back to passages
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
       </div>
     );
   }
@@ -259,7 +120,9 @@ export default function PassageDetailPage() {
       <div className="mb-6">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div>
-            <h1 className="text-2xl lg:text-3xl font-bold">{passage.name}</h1>
+            <h1 className="font-display text-3xl md:text-4xl font-bold tracking-tight">
+              {passage.name}
+            </h1>
             <div className="flex items-center gap-2 mt-2 text-muted-foreground">
               <MapPin className="h-4 w-4" />
               <span>

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "../components/ui/button";
 import {
@@ -12,6 +13,7 @@ import {
   ThermometerSun,
   RefreshCw,
   Download,
+  AlertTriangle,
 } from "lucide-react";
 import { useAuth } from "../contexts/AuthContext";
 import { useAnalytics } from "../hooks/useAnalytics";
@@ -22,6 +24,29 @@ import { WeatherControls } from "./_components/WeatherControls";
 import { WeatherMap } from "./_components/WeatherMap";
 import { WeatherSidebar } from "./_components/WeatherSidebar";
 import type { Region, WeatherData, WeatherLayer } from "./_components/types";
+
+// ============================================================================
+// SAMPLE weather preview.
+//
+// This page has NO live marine-weather backend wired yet, so it renders a
+// fixed set of illustrative values purely to demonstrate the map/sidebar UI.
+// It MUST NOT fabricate random numbers (which read as live, changing data) or
+// invent marine warnings — on a life-safety platform, false wind/wave readings
+// and phantom gale/small-craft warnings are directly dangerous (both false
+// reassurance and false alarm). Real, source-attributed forecasts live in the
+// Passage Planner. A permanent "sample data — not for navigation" banner keeps
+// this unmistakable to the user.
+// ============================================================================
+const SAMPLE_WEATHER: WeatherData = {
+  windSpeed: 18,
+  windDirection: 225,
+  waveHeight: 2.4,
+  wavePeriod: 8,
+  precipitation: 1.2,
+  temperature: 68,
+  pressure: 1015,
+  visibility: 9,
+};
 
 export default function WeatherPageClient() {
   const { user } = useAuth();
@@ -92,63 +117,24 @@ export default function WeatherPageClient() {
     data: weatherData = null,
     isFetching: loading,
     refetch: refetchWeather,
-    dataUpdatedAt,
   } = useQuery<WeatherData>({
     queryKey: ["weather-map", selectedLayer, region, forecastHour],
     queryFn: async () => {
-      // Mock weather data - in production this would call the weather API
-      const mockData: WeatherData = {
-        windSpeed: 15 + Math.random() * 10,
-        windDirection: Math.floor(Math.random() * 360),
-        waveHeight: 1.5 + Math.random() * 2,
-        wavePeriod: 6 + Math.random() * 4,
-        precipitation: Math.random() * 10,
-        temperature: 65 + Math.random() * 15,
-        pressure: 1010 + Math.random() * 20,
-        visibility: 8 + Math.random() * 2,
-      };
-
+      // SAMPLE preview only — fixed values, never randomized. See file header.
       trackFeature("weather_layer_viewed", {
         layer: selectedLayer,
         region,
         forecastHour,
       });
 
-      return mockData;
+      return SAMPLE_WEATHER;
     },
-    staleTime: 0,
+    staleTime: Infinity,
   });
 
-  const { data: warnings = [] } = useQuery<MarineWarning[]>({
-    queryKey: ["marine-warnings"],
-    queryFn: async () => {
-      // Mock warnings data
-      const mockWarnings: MarineWarning[] = [
-        {
-          id: "1",
-          type: "small-craft",
-          severity: "warning",
-          area: "Cape Cod to Maine",
-          description: "Small craft advisory for hazardous seas",
-          validFrom: new Date().toISOString(),
-          validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-        },
-        {
-          id: "2",
-          type: "gale",
-          severity: "watch",
-          area: "Georges Bank",
-          description: "Gale watch for increasing winds",
-          validFrom: new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString(),
-          validUntil: new Date(Date.now() + 36 * 60 * 60 * 1000).toISOString(),
-        },
-      ];
-
-      return mockWarnings;
-    },
-  });
-
-  const lastUpdate = new Date(dataUpdatedAt || Date.now());
+  // No live marine-warning source is wired. We do NOT fabricate warnings —
+  // an empty list renders nothing rather than inventing gale/small-craft alerts.
+  const warnings: MarineWarning[] = [];
 
   const handleExport = () => {
     trackFeature("weather_map_exported", { layer: selectedLayer, region });
@@ -159,7 +145,7 @@ export default function WeatherPageClient() {
     <div className="flex-1 space-y-6 p-4 md:p-8 pt-6">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight font-display">
+          <h1 className="font-display text-3xl md:text-4xl font-bold tracking-tight">
             Weather Maps
           </h1>
           <p className="text-muted-foreground">
@@ -184,6 +170,27 @@ export default function WeatherPageClient() {
             </Button>
           )}
         </div>
+      </div>
+
+      {/* Permanent, unmistakable sample-data disclaimer. This page shows
+          illustrative values only, not live marine weather. */}
+      <div
+        role="alert"
+        className="rounded-md border border-warning/60 bg-warning/10 p-4"
+      >
+        <p className="font-semibold text-warning flex items-center gap-2">
+          <AlertTriangle className="h-4 w-4" />
+          Sample data — not for navigation
+        </p>
+        <p className="text-sm text-muted-foreground mt-1">
+          This map shows fixed sample values to preview the interface. It is not
+          live marine weather and must never be used to make navigation
+          decisions. For real, source-attributed forecasts, use the{" "}
+          <Link href="/planner" className="text-primary hover:underline">
+            Passage Planner
+          </Link>
+          .
+        </p>
       </div>
 
       <MarineWarningsCard warnings={warnings} />
@@ -217,9 +224,9 @@ export default function WeatherPageClient() {
         />
       </div>
 
-      {/* Last Update */}
+      {/* Sample-data reminder (no live timestamp — nothing here is live). */}
       <div className="text-center text-sm text-muted-foreground">
-        Last updated: {lastUpdate.toLocaleString()}
+        Sample preview — values are illustrative, not a live forecast.
       </div>
     </div>
   );

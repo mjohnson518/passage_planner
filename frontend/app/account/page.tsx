@@ -36,13 +36,7 @@ interface AccountLink {
 
 const LINKS: AccountLink[] = [
   {
-    href: "/profile",
-    title: "Profile",
-    description: "Display name, contact info, and account preferences.",
-    Icon: Settings,
-  },
-  {
-    href: "/billing",
+    href: "/pricing",
     title: "Billing",
     description: "Subscription, payment methods, top-up packs, and invoices.",
     Icon: ShieldCheck,
@@ -105,7 +99,7 @@ const LINKS: AccountLink[] = [
 
 const BADGE_CLASSES: Record<"Premium" | "Pro", string> = {
   Premium: "bg-primary/10 text-primary border-primary/30",
-  Pro: "bg-purple-500/10 text-purple-700 border-purple-500/30",
+  Pro: "bg-purple-500/10 text-purple-700 dark:text-purple-300 border-purple-500/30",
 };
 
 function AccountIndexContent() {

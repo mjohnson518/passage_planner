@@ -13,6 +13,7 @@ import { deduplicatedFetch } from "../lib/performance";
 import RequireAuth from "../components/auth/RequireAuth";
 import { features } from "../lib/features";
 import { logger } from "../lib/logger";
+import { authedFetch } from "../lib/apiClient";
 import { PassageFilters } from "./_components/PassageFilters";
 import { PassageCard, type Passage } from "./_components/PassageCard";
 import { PassageSummaryStats } from "./_components/PassageSummaryStats";
@@ -97,7 +98,7 @@ function filterAndSortPassages(
 }
 
 function PassagesPageInner() {
-  const { user, session } = useAuth();
+  const { user } = useAuth();
   const { push } = useRouter();
   const { track, trackFeature } = useAnalytics();
   const queryClient = useQueryClient();
@@ -120,11 +121,7 @@ function PassagesPageInner() {
         const data = await deduplicatedFetch(
           `passages-list-${user?.id}`,
           async () => {
-            const response = await fetch("/api/passages", {
-              headers: {
-                Authorization: `Bearer ${session?.access_token}`,
-              },
-            });
+            const response = await authedFetch("/api/passages");
 
             if (!response.ok) {
               throw new Error("Failed to fetch passages");
@@ -190,7 +187,6 @@ function PassagesPageInner() {
 
   const handleDeletePassage = async (passageId: string) => {
     if (!confirm("Are you sure you want to delete this passage?")) return;
-    if (!session?.access_token) return;
 
     trackFeature("delete_passage", { passageId });
 
@@ -201,9 +197,8 @@ function PassagesPageInner() {
     );
 
     try {
-      const res = await fetch(`/api/passages/${passageId}`, {
+      const res = await authedFetch(`/api/passages/${passageId}`, {
         method: "DELETE",
-        headers: { Authorization: `Bearer ${session.access_token}` },
       });
       if (!res.ok) throw new Error(`Delete failed (${res.status})`);
     } catch (err) {
@@ -214,15 +209,13 @@ function PassagesPageInner() {
 
   const handleBulkExport = async () => {
     if (selectedPassages.size === 0) return;
-    if (!session?.access_token) return;
 
     trackFeature("bulk_export", { count: selectedPassages.size });
 
     try {
-      const res = await fetch("/api/passages/export/bulk", {
+      const res = await authedFetch("/api/passages/export/bulk", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${session.access_token}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -261,10 +254,10 @@ function PassagesPageInner() {
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-8 pt-6 relative">
-      <div className="absolute inset-0 chart-grid opacity-30 pointer-events-none" />
+      <div className="absolute inset-0 chart-grid opacity-30 dark:opacity-[0.08] pointer-events-none" />
       <div className="relative flex items-center justify-between">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight font-display">
+          <h1 className="font-display text-3xl md:text-4xl font-bold tracking-tight">
             Passages
           </h1>
           <p className="text-muted-foreground">

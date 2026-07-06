@@ -41,7 +41,7 @@ export async function POST(request: NextRequest) {
           Authorization: authorization,
         },
         body: JSON.stringify({
-          returnUrl: returnUrl || `${process.env.NEXT_PUBLIC_APP_URL}/profile`,
+          returnUrl: returnUrl || `${process.env.NEXT_PUBLIC_APP_URL}/account`,
         }),
       },
     );

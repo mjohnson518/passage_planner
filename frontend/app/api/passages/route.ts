@@ -8,8 +8,12 @@ export async function GET(request: Request) {
   try {
     const headersList = await headers();
     const authorization = headersList.get("authorization");
+    const cookie = headersList.get("cookie");
 
-    if (!authorization) {
+    // Post-cookie-migration callers authenticate via the auth_token httpOnly
+    // cookie OR a Bearer token. Require at least one; forward both so the
+    // orchestrator can verify whichever is present.
+    if (!authorization && !cookie) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
@@ -19,7 +23,8 @@ export async function GET(request: Request) {
       {
         cache: "no-store",
         headers: {
-          Authorization: authorization,
+          ...(authorization && { Authorization: authorization }),
+          ...(cookie && { Cookie: cookie }),
         },
       },
     );
@@ -45,8 +50,9 @@ export async function POST(request: Request) {
     const body = await request.json();
     const headersList = await headers();
     const authorization = headersList.get("authorization");
+    const cookie = headersList.get("cookie");
 
-    if (!authorization) {
+    if (!authorization && !cookie) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
@@ -58,7 +64,8 @@ export async function POST(request: Request) {
         cache: "no-store",
         headers: {
           "Content-Type": "application/json",
-          Authorization: authorization,
+          ...(authorization && { Authorization: authorization }),
+          ...(cookie && { Cookie: cookie }),
         },
         body: JSON.stringify(body),
       },

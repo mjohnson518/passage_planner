@@ -16,23 +16,31 @@ export default function AgentMonitoringPage() {
   const [isAdmin, setIsAdmin] = useState(false);
 
   useEffect(() => {
-    // Check if user is admin (you'd implement proper role checking)
-    // For now, we'll check if they have a Pro subscription or specific email
     if (!user) {
       push("/login");
       return;
     }
 
-    // Example admin check - replace with proper role-based access control
-    const adminEmails = ["admin@helmwise.co", "marc@example.com"];
-    const hasAdminAccess = adminEmails.includes(user.email || "");
+    // Authorization is verified SERVER-SIDE (never via a client-side email
+    // list, which ships in the bundle and is trivially bypassed). The
+    // orchestrator's /api/admin/verify enforces the real role check.
+    let cancelled = false;
+    fetch("/api/admin/verify", { credentials: "include" })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.ok) {
+          setIsAdmin(true);
+        } else {
+          push("/dashboard");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) push("/dashboard");
+      });
 
-    if (!hasAdminAccess) {
-      push("/dashboard");
-      return;
-    }
-
-    setIsAdmin(true);
+    return () => {
+      cancelled = true;
+    };
   }, [user, push]);
 
   if (!isAdmin) {

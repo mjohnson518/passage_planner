@@ -60,23 +60,28 @@ export const TYPE_META: Record<EntryType, { label: string; classes: string }> =
     },
     position: {
       label: "POSITION",
-      classes: "bg-blue-500/10 text-blue-700 border-blue-500/30",
+      classes:
+        "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30",
     },
     watch_handover: {
       label: "WATCH HANDOVER",
-      classes: "bg-purple-500/10 text-purple-700 border-purple-500/30",
+      classes:
+        "bg-purple-500/10 text-purple-700 dark:text-purple-300 border-purple-500/30",
     },
     weather: {
       label: "WEATHER",
-      classes: "bg-amber-500/10 text-amber-700 border-amber-500/30",
+      classes:
+        "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30",
     },
     engine: {
       label: "ENGINE",
-      classes: "bg-orange-500/10 text-orange-700 border-orange-500/30",
+      classes:
+        "bg-orange-500/10 text-orange-700 dark:text-orange-300 border-orange-500/30",
     },
     fuel: {
       label: "FUEL/WATER",
-      classes: "bg-teal-500/10 text-teal-700 border-teal-500/30",
+      classes:
+        "bg-teal-500/10 text-teal-700 dark:text-teal-300 border-teal-500/30",
     },
     event: {
       label: "EVENT",

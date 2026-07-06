@@ -104,11 +104,15 @@ async function handleAPIRequest(request) {
     // Try network first
     const networkResponse = await fetch(request);
 
-    // Cache successful responses
-    if (networkResponse.ok) {
+    // Cache successful responses. Cache.put only accepts GET requests —
+    // calling it for POST (e.g. /api/plan) throws and rejects the whole
+    // handler, so guard on method.
+    if (networkResponse.ok && request.method === "GET") {
       const cache = await caches.open(DYNAMIC_CACHE);
       cache.put(request, networkResponse.clone());
+    }
 
+    if (networkResponse.ok) {
       // Also store passage plans in IndexedDB for offline viewing
       const url = new URL(request.url);
       if (url.pathname === "/api/plan" && request.method === "POST") {
@@ -191,19 +195,28 @@ async function syncPassages() {
     const store = tx.objectStore("pending_passages");
     const passages = await store.getAll();
 
-    // Send each passage to the server concurrently — passages are independent
+    // Send each passage to the server concurrently — passages are independent.
+    // Auth rides on the same-origin auth_token httpOnly cookie (credentials:
+    // "include") — there is no token stored on the record. Only delete a
+    // pending passage once the server has ACCEPTED it (res.ok); on 401/403/5xx
+    // we leave it queued for the next sync rather than silently dropping it.
     await Promise.all(
       passages.map(async (passage) => {
-        await fetch("/api/passages", {
+        const res = await fetch("/api/passages", {
           method: "POST",
+          credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${passage.token}`,
           },
           body: JSON.stringify(passage.data),
         });
 
-        // Remove from pending after successful sync
+        if (!res.ok) {
+          // Keep the record; a later sync will retry.
+          return;
+        }
+
+        // Remove from pending only after a confirmed successful sync
         const deleteTx = db.transaction("pending_passages", "readwrite");
         await deleteTx.objectStore("pending_passages").delete(passage.id);
       }),
@@ -243,25 +256,55 @@ async function syncAnalytics() {
 
 // Push notifications
 self.addEventListener("push", (event) => {
+  // The backend (PushService) sends a structured JSON payload
+  // { title, body, url, topic, ... }. Parse it and render the real title/body,
+  // stashing the CTA url on the notification so the click handler can open it.
+  // Fall back to plain text only if JSON parsing fails.
+  let payload = {};
+  if (event.data) {
+    try {
+      payload = event.data.json();
+    } catch (e) {
+      payload = { body: event.data.text() };
+    }
+  }
+
+  const title = payload.title || "Helmwise";
   const options = {
-    body: event.data ? event.data.text() : "New update from Helmwise",
+    body: payload.body || "New update from Helmwise",
     icon: "/icon.svg",
     badge: "/icon.svg",
     vibrate: [100, 50, 100],
+    tag: payload.tag,
     data: {
       dateOfArrival: Date.now(),
-      primaryKey: 1,
+      url: payload.url || "/",
+      topic: payload.topic,
     },
   };
 
-  event.waitUntil(self.registration.showNotification("Helmwise", options));
+  event.waitUntil(self.registration.showNotification(title, options));
 });
 
-// Notification click handler
+// Notification click handler — open the CTA url the push carried, focusing an
+// existing tab on that url when one is already open.
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
 
-  event.waitUntil(clients.openWindow("/"));
+  const targetUrl = (event.notification.data && event.notification.data.url) || "/";
+
+  event.waitUntil(
+    clients
+      .matchAll({ type: "window", includeUncontrolled: true })
+      .then((windowClients) => {
+        for (const client of windowClients) {
+          if (client.url.includes(targetUrl) && "focus" in client) {
+            return client.focus();
+          }
+        }
+        return clients.openWindow(targetUrl);
+      }),
+  );
 });
 
 // Helper function to open IndexedDB
