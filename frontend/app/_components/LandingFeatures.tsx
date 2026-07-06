@@ -29,7 +29,7 @@ export function LandingFeatures() {
             Everything for Safe Passage Planning
           </h2>
           <p className="mx-auto mt-5 max-w-2xl text-lg text-white/45">
-            Six specialized AI agents work together to analyze conditions and
+            Specialized AI agents work together to analyze conditions and
             optimize your route
           </p>
         </div>
@@ -83,8 +83,8 @@ export function LandingFeatures() {
           <div className="reveal-on-scroll-delay-2">
             <FeatureCard
               icon={Compass}
-              title="Navigation Warnings"
-              description="Live NAVTEX alerts, restricted zones, and Notice to Mariners for your route"
+              title="Restricted Areas & Hazards"
+              description="Automatic detection of restricted zones, piracy-risk areas, and emergency harbors along your route"
               accent="seafoam"
               dark
             />

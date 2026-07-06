@@ -13,7 +13,7 @@ import {
 
 const STATS = [
   { value: "70+", label: "Ports Covered" },
-  { value: "6", label: "AI Agents" },
+  { value: "5", label: "AI Agents" },
   { value: "<30s", label: "Avg Plan Time" },
 ];
 

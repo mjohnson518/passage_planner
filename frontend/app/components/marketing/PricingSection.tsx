@@ -2,16 +2,20 @@ import Link from 'next/link'
 import { Button } from '../ui/button'
 import { Check, Sparkles, Zap, Crown } from 'lucide-react'
 import { cn } from '../../lib/utils'
+import { PLANS } from '../../lib/plans'
 
+// Tier copy is derived from the shared PLANS config so prices/limits/names never
+// drift from lib/plans.ts (and the dedicated /pricing page). Canonical tier names
+// are Free / Premium / Pro (the billing scheme used in Stripe and signup).
 const plans = [
   {
-    name: 'Explorer',
-    price: '$0',
+    name: PLANS.free.name,
+    price: `$${PLANS.free.price.monthly}`,
     description: 'Perfect for weekend sailors',
     icon: Sparkles,
     features: [
-      '2 passages per month',
-      '3-day weather forecast',
+      `${PLANS.free.limits.passagesPerMonth} passages per month`,
+      `${PLANS.free.limits.forecastDays}-day weather forecast`,
       'Basic route planning',
       'Community support',
     ],
@@ -20,18 +24,18 @@ const plans = [
     accent: 'muted',
   },
   {
-    name: 'Voyager',
-    price: '$19',
+    name: PLANS.premium.name,
+    price: `$${PLANS.premium.price.monthly}`,
     period: '/month',
     description: 'For serious cruisers',
     icon: Zap,
     features: [
       'Unlimited passages',
-      '7-day weather forecast',
-      'All 6 AI agents',
-      'GPX/KML export',
+      `${PLANS.premium.limits.forecastDays}-day weather forecast`,
+      'All AI agents access',
+      'GPX/KML/PDF export',
       'Email support',
-      'Mobile app access',
+      'Install as mobile app (PWA)',
     ],
     cta: 'Start Free Trial',
     href: '/signup?plan=premium',
@@ -39,18 +43,18 @@ const plans = [
     accent: 'seafoam',
   },
   {
-    name: 'Captain',
-    price: '$49',
+    name: PLANS.pro.name,
+    price: `$${PLANS.pro.price.monthly}`,
     period: '/month',
     description: 'For professionals & fleets',
     icon: Crown,
     features: [
-      'Everything in Voyager',
-      'API access',
+      'Everything in Premium',
+      `API access (${PLANS.pro.limits.apiCallsPerDay} calls/day)`,
       'Fleet management',
-      'Custom agents',
+      'Crew certification tracking',
+      'Sat-comm position reporting',
       'Priority support',
-      'Advanced analytics',
     ],
     cta: 'Start Free Trial',
     href: '/signup?plan=pro',

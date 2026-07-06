@@ -9,7 +9,6 @@ import {
   Map,
   Shield,
   Ship,
-  AlertTriangle,
   Download,
   Wifi,
   ArrowRight,
@@ -52,12 +51,6 @@ export default function FeaturesPage() {
       name: "Port Agent",
       description:
         "Comprehensive database of 70+ ports across the East Coast, Gulf, West Coast, Great Lakes, and Caribbean. Marina facilities, entry requirements, and local knowledge.",
-    },
-    {
-      icon: AlertTriangle,
-      name: "Warning Agent",
-      description:
-        "Monitors NAVTEX broadcasts, coast guard alerts, and notices to mariners. Surfaces active navigation warnings along your planned route.",
     },
   ];
 
@@ -114,7 +107,7 @@ export default function FeaturesPage() {
             <span className="text-gradient">Safer Passages</span>
           </h1>
           <p className="mx-auto mt-6 max-w-2xl text-lg text-muted-foreground">
-            Helmwise coordinates six specialized AI agents working in parallel
+            Helmwise coordinates five specialized AI agents working in parallel
             to deliver comprehensive passage plans in seconds. Real-time data,
             conservative safety margins, and professional-grade exports.
           </p>
@@ -126,10 +119,10 @@ export default function FeaturesPage() {
         <div className="mx-auto max-w-7xl">
           <div className="text-center mb-16">
             <span className="badge-brass mb-4 inline-block">Architecture</span>
-            <h2 className="font-display mt-2">Six Specialized AI Agents</h2>
+            <h2 className="font-display mt-2">Five Specialized AI Agents</h2>
             <p className="mx-auto mt-4 max-w-2xl text-lg text-muted-foreground">
-              Each agent is an expert in its domain, running in parallel via the
-              Model Context Protocol to deliver analysis in seconds.
+              Each agent is an expert in its domain, working in parallel to
+              deliver analysis in seconds.
             </p>
           </div>
 

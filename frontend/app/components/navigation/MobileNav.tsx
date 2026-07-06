@@ -38,8 +38,8 @@ const navItems: NavItem[] = [
     requireAuth: true
   },
   {
-    name: 'Profile',
-    href: '/profile',
+    name: 'Account',
+    href: '/account',
     icon: User,
     requireAuth: true
   }

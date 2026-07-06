@@ -12,7 +12,7 @@ const STEPS = [
     step: "02",
     title: "AI Analysis",
     description:
-      "Six specialized agents analyze weather, tides, hazards, and safety factors simultaneously.",
+      "Specialized agents analyze weather, tides, hazards, and safety factors simultaneously.",
   },
   {
     step: "03",

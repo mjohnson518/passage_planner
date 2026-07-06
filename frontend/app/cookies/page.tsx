@@ -64,31 +64,12 @@ export default function CookiesPage() {
                   <tbody>
                     <tr className="border-b border-border/50">
                       <td className="py-3 pr-4 font-mono text-xs">
-                        sb-auth-token
+                        auth_token
                       </td>
                       <td className="py-3 pr-4">
-                        Authentication session token via Supabase. Keeps you
-                        signed in securely.
-                      </td>
-                      <td className="py-3">Session</td>
-                    </tr>
-                    <tr className="border-b border-border/50">
-                      <td className="py-3 pr-4 font-mono text-xs">
-                        sb-refresh-token
-                      </td>
-                      <td className="py-3 pr-4">
-                        Refresh token for maintaining your authenticated
-                        session.
-                      </td>
-                      <td className="py-3">7 days</td>
-                    </tr>
-                    <tr className="border-b border-border/50">
-                      <td className="py-3 pr-4 font-mono text-xs">
-                        csrf-token
-                      </td>
-                      <td className="py-3 pr-4">
-                        Cross-Site Request Forgery protection. Prevents
-                        unauthorized actions on your behalf.
+                        Secure, httpOnly authentication session token set by
+                        Helmwise. Keeps you signed in and is cleared when you log
+                        out. Not accessible to JavaScript.
                       </td>
                       <td className="py-3">Session</td>
                     </tr>
@@ -97,112 +78,85 @@ export default function CookiesPage() {
               </div>
             </section>
 
-            {/* Preference Cookies */}
+            {/* Local storage for preferences */}
             <section>
               <h2 className="font-display text-2xl mb-4">
-                2. Preference Cookies
+                2. Local Storage (Preferences)
               </h2>
               <p className="text-muted-foreground mb-4">
-                These cookies remember your settings and preferences to provide
-                a more personalized experience.
+                Beyond the essential cookie above, Helmwise stores a small number
+                of preferences in your browser&apos;s <strong>local storage</strong>{" "}
+                rather than in cookies. Local storage stays on your device and is
+                never transmitted to our servers automatically.
               </p>
               <div className="overflow-x-auto">
                 <table className="w-full text-sm text-muted-foreground">
                   <thead>
                     <tr className="border-b border-border">
                       <th className="text-left py-3 pr-4 font-semibold text-foreground">
-                        Cookie
+                        Key
                       </th>
                       <th className="text-left py-3 pr-4 font-semibold text-foreground">
                         Purpose
                       </th>
                       <th className="text-left py-3 font-semibold text-foreground">
-                        Duration
+                        Type
                       </th>
                     </tr>
                   </thead>
                   <tbody>
+                    <tr className="border-b border-border/50">
+                      <td className="py-3 pr-4 font-mono text-xs">
+                        helmwise_cookie_consent
+                      </td>
+                      <td className="py-3 pr-4">
+                        Records your response to the cookie/consent banner so we
+                        don&apos;t ask again.
+                      </td>
+                      <td className="py-3">Local storage</td>
+                    </tr>
+                    <tr className="border-b border-border/50">
+                      <td className="py-3 pr-4 font-mono text-xs">
+                        helmwise_analytics_consent
+                      </td>
+                      <td className="py-3 pr-4">
+                        Records whether you have opted in to anonymous product
+                        analytics.
+                      </td>
+                      <td className="py-3">Local storage</td>
+                    </tr>
                     <tr className="border-b border-border/50">
                       <td className="py-3 pr-4 font-mono text-xs">theme</td>
                       <td className="py-3 pr-4">
                         Stores your preferred color theme (light or dark mode).
                       </td>
-                      <td className="py-3">1 year</td>
-                    </tr>
-                    <tr className="border-b border-border/50">
-                      <td className="py-3 pr-4 font-mono text-xs">locale</td>
-                      <td className="py-3 pr-4">
-                        Stores your preferred language and unit system (nautical
-                        miles, knots, etc.).
-                      </td>
-                      <td className="py-3">1 year</td>
+                      <td className="py-3">Local storage</td>
                     </tr>
                     <tr className="border-b border-border/50">
                       <td className="py-3 pr-4 font-mono text-xs">
-                        vessel-defaults
+                        Supabase session
                       </td>
                       <td className="py-3 pr-4">
-                        Remembers your default vessel selection for quicker
-                        passage planning.
+                        Your authentication session is also cached in local
+                        storage by our authentication provider (Supabase) to keep
+                        you signed in.
                       </td>
-                      <td className="py-3">1 year</td>
+                      <td className="py-3">Local storage</td>
                     </tr>
                   </tbody>
                 </table>
               </div>
             </section>
 
-            {/* Analytics Cookies */}
+            {/* Analytics */}
             <section>
-              <h2 className="font-display text-2xl mb-4">
-                3. Analytics Cookies
-              </h2>
+              <h2 className="font-display text-2xl mb-4">3. Analytics</h2>
               <p className="text-muted-foreground mb-4">
-                These cookies help us understand how the Service is used so we
-                can improve it. All analytics data is collected anonymously.
-              </p>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm text-muted-foreground">
-                  <thead>
-                    <tr className="border-b border-border">
-                      <th className="text-left py-3 pr-4 font-semibold text-foreground">
-                        Cookie
-                      </th>
-                      <th className="text-left py-3 pr-4 font-semibold text-foreground">
-                        Purpose
-                      </th>
-                      <th className="text-left py-3 font-semibold text-foreground">
-                        Duration
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr className="border-b border-border/50">
-                      <td className="py-3 pr-4 font-mono text-xs">
-                        sentry-trace
-                      </td>
-                      <td className="py-3 pr-4">
-                        Anonymous error tracking and performance monitoring via
-                        Sentry. Helps us identify and fix issues.
-                      </td>
-                      <td className="py-3">Session</td>
-                    </tr>
-                    <tr className="border-b border-border/50">
-                      <td className="py-3 pr-4 font-mono text-xs">
-                        usage-session
-                      </td>
-                      <td className="py-3 pr-4">
-                        Anonymous session identifier for understanding usage
-                        patterns (features used, navigation flows).
-                      </td>
-                      <td className="py-3">30 days</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <p className="text-muted-foreground mt-4">
-                We do not use cookies for advertising purposes. We do not use
-                third-party advertising cookies or tracking pixels.
+                We use Sentry for anonymous error and performance monitoring.
+                Any product analytics are only collected after you opt in via
+                the consent banner. We do <strong>not</strong> use cookies for
+                advertising purposes, and we do not use third-party advertising
+                cookies or tracking pixels.
               </p>
             </section>
 

@@ -62,7 +62,7 @@ export function HeaderUserMenu({
                 <span>Account</span>
               </Link>
               <Link
-                href="/billing"
+                href="/account"
                 className="flex items-center gap-3 px-3 py-2 rounded-md text-sm hover:bg-muted/50 transition-colors"
               >
                 <CreditCard className="h-4 w-4 text-muted-foreground" />

@@ -28,13 +28,19 @@ const TIER_DESCRIPTIONS: Record<string, string> = {
   enterprise: "Custom solutions for marinas and large fleets",
 };
 
+// Capitalize the shared support-tier value ("community" -> "Community support")
+const supportLabel = (tier: keyof typeof PLANS) => {
+  const s = PLANS[tier].features.support;
+  return `${s.charAt(0).toUpperCase()}${s.slice(1)} support`;
+};
+
 const TIER_FEATURE_LABELS: Record<string, string[]> = {
   free: [
     `${PLANS.free.limits.passagesPerMonth} passages per month`,
     `${PLANS.free.limits.forecastDays}-day weather forecast`,
     "Basic route planning",
     "Tide predictions",
-    `${PLANS.free.features.support} support`,
+    supportLabel("free"),
     "Mobile web access",
   ],
   premium: [
@@ -43,9 +49,9 @@ const TIER_FEATURE_LABELS: Record<string, string[]> = {
     "All AI agents access",
     "GPX/KML/PDF export",
     "Weather routing",
-    "Offline charts",
-    `${PLANS.premium.features.support} support`,
-    "Mobile app (coming soon)",
+    "Offline passage plans (PWA)",
+    supportLabel("premium"),
+    "Install as mobile app (PWA)",
   ],
   pro: [
     "Everything in Premium",
@@ -54,9 +60,9 @@ const TIER_FEATURE_LABELS: Record<string, string[]> = {
     "Crew certification tracking",
     "Sat-comm position reporting (InReach / Iridium / YB)",
     `${PLANS.pro.limits.forecastDays}-day weather forecast`,
-    `${PLANS.pro.features.support} support`,
-    "Advanced analytics",
-    "Dedicated account manager",
+    supportLabel("pro"),
+    "Vessel maintenance tracking",
+    "Logbook PDF export",
   ],
 };
 
@@ -133,7 +139,7 @@ export default function PricingClient() {
             credentials: "include",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              returnUrl: `${window.location.origin}/profile`,
+              returnUrl: `${window.location.origin}/account`,
             }),
           });
           if (portalRes.ok) {

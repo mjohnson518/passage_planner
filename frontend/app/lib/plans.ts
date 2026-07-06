@@ -38,7 +38,8 @@ export const PLANS = {
       exportFormats: ['gpx', 'pdf', 'kml', 'api'],
       support: 'priority',
       fleetManagement: true,
-      customAgents: true,
+      // Custom agent sandbox (F3) is deferred — keep false until it ships.
+      customAgents: false,
     },
     topUpEligible: true,
   },

@@ -2,14 +2,7 @@ import Link from "next/link";
 import type { Metadata } from "next";
 import { Header } from "../components/layout/Header";
 import { Button } from "../components/ui/button";
-import {
-  Anchor,
-  Mail,
-  Twitter,
-  Github,
-  Linkedin,
-  ArrowRight,
-} from "lucide-react";
+import { Anchor, Mail, ArrowRight } from "lucide-react";
 
 export const metadata: Metadata = {
   title: "Contact - Helmwise",
@@ -82,44 +75,6 @@ export default function ContactPage() {
                   <ArrowRight className="h-3 w-3" />
                 </a>
               </div>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      {/* Social */}
-      <section className="px-4 py-16 sm:px-6 lg:px-8">
-        <div className="mx-auto max-w-4xl text-center">
-          <span className="badge-primary mb-4 inline-block">Follow Along</span>
-          <h2 className="font-display mt-2 mb-8">Find Us Elsewhere</h2>
-          <div className="flex flex-wrap justify-center gap-4">
-            {[
-              {
-                label: "Twitter",
-                icon: Twitter,
-                href: "https://twitter.com/helmwise",
-              },
-              {
-                label: "GitHub",
-                icon: Github,
-                href: "https://github.com/helmwise",
-              },
-              {
-                label: "LinkedIn",
-                icon: Linkedin,
-                href: "https://linkedin.com/company/helmwise",
-              },
-            ].map((social) => (
-              <a
-                key={social.label}
-                href={social.href}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-2 rounded-md border border-border bg-card px-5 py-3 text-sm font-medium transition-all hover:border-primary/40 hover:text-primary hover:shadow-maritime"
-              >
-                <social.icon className="h-5 w-5" />
-                {social.label}
-              </a>
             ))}
           </div>
         </div>

@@ -42,11 +42,11 @@ export function PricingFaqSection() {
           />
           <FAQItem
             question="Is there a free trial?"
-            answer="Yes, both Premium and Pro plans come with a 14-day free trial. No credit card required to start."
+            answer="Our Free plan lets you start with no credit card required. Premium and Pro plans include a 14-day free trial; a card is collected at signup and you won't be charged until the trial ends."
           />
           <FAQItem
             question="What payment methods do you accept?"
-            answer="We accept all major credit cards, debit cards, and PayPal through our secure payment processor, Stripe."
+            answer="We accept all major credit and debit cards through our secure payment processor, Stripe."
           />
           <FAQItem
             question="Can I cancel my subscription?"

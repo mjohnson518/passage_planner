@@ -97,7 +97,7 @@ export default function HomePage() {
           </div>
 
           <p className="mt-8 font-mono-data text-xs text-white/25">
-            14-day free trial · No credit card required · Cancel anytime
+            Free plan · 14-day trial on paid plans · Cancel anytime
           </p>
         </div>
       </section>

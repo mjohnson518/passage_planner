@@ -90,9 +90,9 @@ export default function AboutPage() {
             <span className="badge-brass mb-4">Technology</span>
             <h2 className="font-display mt-4">How Helmwise Works</h2>
             <p className="mx-auto mt-4 max-w-2xl text-lg text-muted-foreground">
-              Helmwise uses the Model Context Protocol to coordinate specialized
-              AI agents. Each agent is an expert in its domain, working in
-              parallel to deliver comprehensive analysis in seconds.
+              Helmwise coordinates specialized AI agents, each an expert in its
+              domain, working in parallel to deliver comprehensive analysis in
+              seconds.
             </p>
           </div>
 
@@ -120,10 +120,6 @@ export default function AboutPage() {
                     name: "Port Agent",
                     desc: "Provides marina facilities, entry requirements, and local knowledge for 70+ ports",
                   },
-                  {
-                    name: "Warning Agent",
-                    desc: "Monitors NAVTEX, coast guard alerts, and notices to mariners",
-                  },
                 ].map((agent) => (
                   <div
                     key={agent.name}
@@ -148,9 +144,9 @@ export default function AboutPage() {
                   <Anchor className="h-10 w-10 text-primary-foreground" />
                 </div>
 
-                {/* Orbiting agents */}
-                {[Cloud, Waves, Map, Shield, Anchor, Compass].map((Icon, i) => {
-                  const angle = i * 60 * (Math.PI / 180);
+                {/* Orbiting agents — one per specialized agent (5) */}
+                {[Cloud, Waves, Map, Shield, Compass].map((Icon, i) => {
+                  const angle = i * 72 * (Math.PI / 180);
                   const radius = 140;
                   const x = Math.cos(angle) * radius;
                   const y = Math.sin(angle) * radius;
@@ -175,8 +171,8 @@ export default function AboutPage() {
                   className="absolute inset-0 w-full h-full"
                   viewBox="0 0 400 400"
                 >
-                  {[0, 1, 2, 3, 4, 5].map((i) => {
-                    const angle = i * 60 * (Math.PI / 180);
+                  {[0, 1, 2, 3, 4].map((i) => {
+                    const angle = i * 72 * (Math.PI / 180);
                     const x = 200 + Math.cos(angle) * 140;
                     const y = 200 + Math.sin(angle) * 140;
                     return (
