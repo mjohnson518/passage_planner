@@ -190,9 +190,12 @@ ${placemarks}
    * Build CSV string
    */
   private buildCSV(route: Route): string {
+    // RFC 4180: wrap fields in quotes and double any embedded quote.
+    const csvField = (v: unknown): string =>
+      `"${String(v ?? '').replace(/"/g, '""')}"`;
     const header = 'Waypoint,Latitude,Longitude,Name,Description';
     const rows = route.waypoints.map((wp, index) =>
-      `WP${index + 1},${wp.latitude},${wp.longitude},"${wp.name || ''}","${wp.description || ''}"`
+      `WP${index + 1},${wp.latitude},${wp.longitude},${csvField(wp.name)},${csvField(wp.description)}`
     );
 
     return [header, ...rows].join('\n');

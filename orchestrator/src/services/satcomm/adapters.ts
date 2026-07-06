@@ -24,6 +24,16 @@ export const KNOWN_VENDORS: Vendor[] = [
   "yb_tracking",
 ];
 
+// Vendors whose adapters are fully wired (verify + parse). The others are
+// documented stubs whose verify() is hardwired false, so any device registered
+// against them can never authenticate a webhook. Gate device creation on this
+// list so we never hand out a webhook URL that will always 401.
+export const IMPLEMENTED_VENDORS: Vendor[] = ["generic"];
+
+export function isVendorImplemented(vendor: string): vendor is Vendor {
+  return (IMPLEMENTED_VENDORS as string[]).includes(vendor);
+}
+
 export interface NormalisedPosition {
   deviceId: string;
   reportedAt: Date;

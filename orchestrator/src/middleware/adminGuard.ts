@@ -4,7 +4,7 @@ import { Pool } from "pg";
 
 /**
  * Role-check middleware — verifies the authenticated user has `role = 'admin'`
- * in the `users` table. Must be chained AFTER authentication so `req.user.id`
+ * in the `profiles` table. Must be chained AFTER authentication so `req.user.id`
  * is populated. Replaces the inline DB-lookup-plus-compare pattern previously
  * repeated across 6+ admin endpoints; one missed call site would be a
  * privilege-escalation vector.
@@ -20,9 +20,13 @@ export function createRequireAdminRole(pool: Pool, logger: Logger) {
       if (!userId) {
         return res.status(401).json({ error: "Authentication required" });
       }
-      const result = await pool.query("SELECT role FROM users WHERE id = $1", [
-        userId,
-      ]);
+      // Fail-closed: the app user store is `profiles`. If the `role` column
+      // is absent this query errors and the catch below denies access (500),
+      // which is the correct default for an admin gate.
+      const result = await pool.query(
+        "SELECT role FROM profiles WHERE id = $1",
+        [userId],
+      );
       if (!result.rows[0] || result.rows[0].role !== "admin") {
         return res.status(403).json({ error: "Admin access required" });
       }

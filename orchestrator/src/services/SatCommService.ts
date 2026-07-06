@@ -4,6 +4,7 @@ import type Redis from "ioredis";
 import type { Logger } from "pino";
 import { PushService } from "./PushService";
 import type { NormalisedPosition, Vendor } from "./satcomm/adapters";
+import { isVendorImplemented } from "./satcomm/adapters";
 
 // ============================================================================
 // SatCommService — sat-comm device registry + position ingestion + off-route
@@ -73,6 +74,17 @@ export class SatCommService {
     deviceId: string;
     nickname?: string;
   }): Promise<DeviceRow> {
+    // Only allow vendors with a fully-wired adapter. Registering a stub vendor
+    // would return a webhook URL that always 401s (verify() === false), so the
+    // position-reporting feature would silently never work. Fail loudly at
+    // creation instead. Callers surface this as a 400 to the client.
+    if (!isVendorImplemented(args.vendor)) {
+      const err = new Error(
+        `Sat-comm vendor '${args.vendor}' adapter is not yet available`,
+      ) as Error & { code?: string };
+      err.code = "VENDOR_NOT_IMPLEMENTED";
+      throw err;
+    }
     const secret = this.generateWebhookSecret();
     const result = await this.pool.query<DeviceRow>(
       `INSERT INTO sat_comm_devices

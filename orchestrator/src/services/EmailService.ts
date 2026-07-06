@@ -69,11 +69,8 @@ export class EmailService {
   async sendTrialEndingReminders(): Promise<void> {
     try {
       // Get users whose trials are ending in 3 days
-      const threeDaysFromNow = new Date();
-      threeDaysFromNow.setDate(threeDaysFromNow.getDate() + 3);
-
       const { data: users, error } = await this.supabase
-        .from("users")
+        .from("profiles")
         .select("id, email, created_at")
         .eq("subscription_tier", "free")
         .lte(
@@ -119,7 +116,7 @@ export class EmailService {
 
       // Get all active users
       const { data: users, error: usersError } = await this.supabase
-        .from("users")
+        .from("profiles")
         .select("id, email")
         .neq("subscription_status", "canceled");
 
@@ -408,15 +405,40 @@ export class EmailService {
     recipient: string,
   ): Promise<void> {
     try {
-      await this.supabase.from("email_logs").insert({
+      // supabase-js .insert() does not throw — it resolves with { error }.
+      // Inspect it explicitly so audit-log failures are not silently discarded.
+      const { error } = await this.supabase.from("email_logs").insert({
         user_id: userId,
         type,
         recipient,
         sent_at: new Date().toISOString(),
       });
+      if (error) {
+        logger.error({ error, userId, type }, "Failed to log email");
+      }
     } catch (error) {
       logger.error({ error, userId, type }, "Failed to log email");
     }
+  }
+
+  /**
+   * Delete email audit-log rows older than the given retention window.
+   * Returns the number of rows deleted (0 on error/none).
+   */
+  async cleanupOldEmailLogs(retentionDays = 90): Promise<number> {
+    const cutoff = new Date(
+      Date.now() - retentionDays * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const { data, error } = await this.supabase
+      .from("email_logs")
+      .delete()
+      .lt("sent_at", cutoff)
+      .select("id");
+    if (error) {
+      logger.error({ error, retentionDays }, "Failed to delete old email logs");
+      throw error;
+    }
+    return Array.isArray(data) ? data.length : 0;
   }
 
   // Email HTML templates (simplified versions)

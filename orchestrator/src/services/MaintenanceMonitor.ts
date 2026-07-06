@@ -279,8 +279,16 @@ export function evaluateOverdue(
     }
   }
 
-  if (item.interval_hours !== null && item.hours_meter_source !== null) {
-    const baseline = item.last_serviced_at_hours ?? 0;
+  if (
+    item.interval_hours !== null &&
+    item.hours_meter_source !== null &&
+    // Only track hours when a meter baseline was recorded at last service.
+    // Assuming baseline 0 would falsely flag a high-hours engine as overdue
+    // on every service, re-alerting indefinitely.
+    item.last_serviced_at_hours !== null &&
+    item.last_serviced_at_hours !== undefined
+  ) {
+    const baseline = item.last_serviced_at_hours;
     const current =
       item.hours_meter_source === "engine"
         ? vessel.current_engine_hours

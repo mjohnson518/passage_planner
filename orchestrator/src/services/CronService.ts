@@ -4,12 +4,14 @@ import { emailService } from "./EmailService";
 import { AsamIngestService } from "./hazards/AsamIngestService";
 import type { PassageDriftMonitor } from "./PassageDriftMonitor";
 import type { MaintenanceMonitor } from "./MaintenanceMonitor";
+import type { SatCommService } from "./SatCommService";
 import https from "https";
 import http from "http";
 
 export interface CronDependencies {
   driftMonitor?: PassageDriftMonitor | null;
   maintenanceMonitor?: MaintenanceMonitor | null;
+  satCommService?: SatCommService | null;
 }
 
 export class CronService {
@@ -120,6 +122,27 @@ export class CronService {
       );
     }
 
+    // Sat-comm position-report retention. Vessel location history is PII /
+    // safety-sensitive tracking data; enforce the documented 90-day window
+    // (POSITION_RETENTION_DAYS) daily at 02:30. No-op when SatCommService
+    // wasn't wired (DB unavailable).
+    if (this.deps.satCommService) {
+      const satComm = this.deps.satCommService;
+      this.scheduleJob("satcomm-position-purge", "30 2 * * *", async () => {
+        this.logger.info("Running sat-comm position report purge");
+        try {
+          const deleted = await satComm.purgeOldPositionReports();
+          this.logger.info({ deleted }, "Sat-comm position purge finished");
+        } catch (error) {
+          this.logger.error({ error }, "Sat-comm position purge failed");
+        }
+      });
+    } else {
+      this.logger.warn(
+        "SatCommService not wired — skipping position-report purge schedule",
+      );
+    }
+
     this.logger.info("Cron jobs scheduled");
   }
 
@@ -148,9 +171,8 @@ export class CronService {
   }
 
   private async cleanupOldEmailLogs() {
-    // This would connect to the database and clean up logs older than 90 days
-    // Implementation depends on your database schema
-    this.logger.info("Email logs cleanup completed");
+    const deleted = await emailService.cleanupOldEmailLogs(90);
+    this.logger.info({ deleted }, "Email logs cleanup completed");
   }
 
   private async checkExternalApiHealth(): Promise<void> {
