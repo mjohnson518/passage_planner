@@ -475,7 +475,7 @@ export class WeatherAgent extends BaseAgent {
       parameters,
       model: 'GFS',
       cycle: `${date}${hour}`,
-      url: `https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_${resStr}_deg.pl?dir=/gfs.${date}/${hour}/atmos`,
+      url: `https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_${resStr}.pl?dir=/gfs.${date}/${hour}/atmos`,
       format: 'GRIB2',
       availableParameters: ['UGRD', 'VGRD', 'PRMSL', 'TMP', 'HTSGW', 'PERPW', 'DIRPW'],
       message: 'Use GribService.getGriddedForecast() for processed gridded data, or download GRIB2 from URL above'

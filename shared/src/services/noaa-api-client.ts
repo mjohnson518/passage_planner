@@ -347,8 +347,12 @@ export class NOAAAPIClient {
       this.logger.info({ count: warnings.length }, 'Retrieved active alerts');
       return warnings;
     } catch (error) {
-      this.logger.warn({ error }, 'Failed to fetch alerts, returning empty array');
-      return [];
+      // SAFETY: do NOT swallow this into an empty array. A silent [] is
+      // indistinguishable from "genuinely no active warnings", so a gale/storm
+      // warning missed during an alerts-API outage would render as calm.
+      // Throw so the caller can surface an explicit degradation warning.
+      this.logger.warn({ error }, 'Failed to fetch active alerts — signalling degradation to caller');
+      throw error instanceof Error ? error : new Error('Failed to fetch active alerts');
     }
   }
 

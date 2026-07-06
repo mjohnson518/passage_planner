@@ -13,13 +13,46 @@ export interface MarineWeatherForecast {
     longitude: number;
     name?: string;
   };
-  issuedAt: Date;
+  issuedAt: Date; // Model/forecast GENERATION time (may be hours old for latest available run)
+  fetchedAt?: Date; // When WE retrieved this forecast — the value the 1h freshness gate must use
   periods: WeatherPeriod[];
   warnings: WeatherWarning[];
   waveHeight: WaveData[];
   windData: WindData[];
   visibility: VisibilityData[];
   dataWarnings?: string[]; // Non-fatal data quality warnings (e.g., wave data unavailable)
+}
+
+/**
+ * Rehydrate all Date fields on a MarineWeatherForecast that has been through
+ * JSON serialization (cache reads via CacheManager.getWithMetadata do JSON.parse,
+ * turning every Date into an ISO string). Downstream code calls .toLocaleDateString()
+ * and does `onset <= end` Date comparisons, both of which break on strings.
+ * SAFETY: string dates silently make warning-window overlap checks return false,
+ * so an active severe warning would read as inactive on cached data. Fail loud
+ * by restoring real Dates on every cache boundary crossing. Also deep-copies the
+ * arrays so callers may safely append dataWarnings without mutating the cache.
+ */
+export function rehydrateMarineForecast(f: MarineWeatherForecast): MarineWeatherForecast {
+  return {
+    ...f,
+    issuedAt: new Date(f.issuedAt),
+    fetchedAt: f.fetchedAt ? new Date(f.fetchedAt) : undefined,
+    periods: (f.periods || []).map(p => ({
+      ...p,
+      startTime: new Date(p.startTime),
+      endTime: new Date(p.endTime),
+    })),
+    warnings: (f.warnings || []).map(w => ({
+      ...w,
+      onset: new Date(w.onset),
+      expires: new Date(w.expires),
+    })),
+    waveHeight: (f.waveHeight || []).map(w => ({ ...w, time: new Date(w.time) })),
+    windData: (f.windData || []).map(w => ({ ...w, time: new Date(w.time) })),
+    visibility: (f.visibility || []).map(v => ({ ...v, time: new Date(v.time) })),
+    dataWarnings: f.dataWarnings ? [...f.dataWarnings] : undefined,
+  };
 }
 
 export interface WeatherPeriod {
@@ -130,25 +163,50 @@ export class NOAAWeatherService {
         age: cachedData.age, 
         ttl: cachedData.ttl 
       }, 'Returning cached marine forecast');
-      return cachedData.value;
+      // SAFETY: rehydrate Date fields — cache read returned JSON-parsed strings.
+      return rehydrateMarineForecast(cachedData.value);
     }
-    
+
     try {
-      // Get REAL weather forecast from NOAA with circuit breaker protection
-      const [forecast, alerts] = await Promise.all([
-        this.forecastBreaker.fire(latitude, longitude).then((result: any) => result).catch(async (error) => {
-          // If circuit is open, try to return cached data
-          this.logger.warn({ error: error.message }, 'Circuit breaker open for forecast, checking cache');
-          const fallbackCache = await this.cache.get<any>(`weather:forecast:fallback:${latitude.toFixed(4)},${longitude.toFixed(4)}`);
-          if (fallbackCache) {
-            this.logger.info('Using fallback cached forecast data');
-            return fallbackCache;
-          }
-          throw error; // Re-throw if no cache available
-        }),
-        this.noaaClient.getActiveAlerts(latitude, longitude)
-      ]);
-      
+      // Get REAL weather forecast from NOAA with circuit breaker protection.
+      let forecast: any;
+      try {
+        forecast = await this.forecastBreaker.fire(latitude, longitude);
+      } catch (error: any) {
+        // Forecast fetch failed (circuit open or upstream error): fall back to the
+        // last-known-good forecast we stored in internal MarineWeatherForecast shape.
+        // SAFETY: return it DIRECTLY (rehydrated) without re-running raw-NOAA schema
+        // validation — that value is already our internal format, not the raw NOAA
+        // shape, so re-validating it would always throw and defeat the fallback.
+        // The caller's freshness gate (assertWeatherFresh on fetchedAt) will still
+        // reject it if it is too stale.
+        this.logger.warn({ error: error?.message }, 'Forecast fetch failed, checking fallback cache');
+        const fallbackCache = await this.cache.get<MarineWeatherForecast>(
+          `weather:forecast:fallback:${latitude.toFixed(4)},${longitude.toFixed(4)}`
+        );
+        if (fallbackCache) {
+          this.logger.info('Using fallback cached forecast data (stale — live NOAA unavailable)');
+          const rehydrated = rehydrateMarineForecast(fallbackCache);
+          rehydrated.dataWarnings = [
+            ...(rehydrated.dataWarnings || []),
+            'Live NOAA forecast unavailable — using last cached forecast, which may be stale. Verify conditions independently before departure.',
+          ];
+          return rehydrated;
+        }
+        throw error; // Re-throw if no cache available
+      }
+
+      // Active alerts — a fetch failure must NOT masquerade as "no active warnings".
+      let alerts: any;
+      let alertsFetchFailed = false;
+      try {
+        alerts = await this.noaaClient.getActiveAlerts(latitude, longitude);
+      } catch (alertsError) {
+        alertsFetchFailed = true;
+        alerts = [];
+        this.logger.warn({ error: alertsError, latitude, longitude }, 'Active alerts fetch failed — surfacing degradation');
+      }
+
       // SAFETY CRITICAL: Validate API responses at boundary before processing
       const forecastParse = NOAAForecastResponseSchema.safeParse(forecast);
       if (!forecastParse.success) {
@@ -176,6 +234,11 @@ export class NOAAWeatherService {
 
       const dataWarnings: string[] = [];
       if (waveDataWarning) dataWarnings.push(waveDataWarning);
+      if (alertsFetchFailed) {
+        dataWarnings.push(
+          'Active weather alerts could not be retrieved — an empty warning list does NOT confirm calm conditions. Check official NWS/marine broadcasts before departure.'
+        );
+      }
 
       // Transform NOAA format to our internal format
       const marineForecast: MarineWeatherForecast = {
@@ -185,6 +248,7 @@ export class NOAAWeatherService {
           name: undefined // Will be populated from grid point city
         },
         issuedAt: new Date(validatedForecast.generatedAt),
+        fetchedAt: new Date(), // freshness gate uses THIS, not model generatedAt
         periods: validatedForecast.periods.slice(0, days * 2).map(period => ({
           startTime: new Date(period.startTime),
           endTime: new Date(period.endTime),
@@ -238,7 +302,11 @@ export class NOAAWeatherService {
    * SAFETY: Applies a safety floor of 1.3x sustained speed.
    */
   private parseGustFromForecast(detailedForecast: string, sustainedSpeed: number): number | null {
-    const match = detailedForecast.match(/gusts?\s+(?:up\s+)?to\s+(\d+)\s*(mph|kt|knots)/i);
+    // NWS text overwhelmingly phrases gusts as "with gusts as high as 25 mph";
+    // also handle "gusts to N", "gusts up to N", "gusts around/near N".
+    const match = detailedForecast.match(
+      /gusts?\s+(?:up\s+to|to|as\s+high\s+as|around|near)?\s*(\d+)\s*(mph|kt|knots)/i,
+    );
     if (!match) return null;
 
     let gustSpeed = parseInt(match[1], 10);
@@ -328,14 +396,19 @@ export class NOAAWeatherService {
       warnings.push(...severeWarnings.map(w => w.headline));
     }
     
-    // Check wind conditions
+    // Check wind conditions.
+    // SAFETY: gusts are compared against the user's stated maximum directly — NOT
+    // maxWindSpeed * 1.5. Tolerating gusts 50% over the limit applies the margin in
+    // the unsafe direction (CLAUDE.md mandates conservative, worst-case margins).
     const dangerousWinds = forecast.windData.filter(
-      w => w.speed > preferences.maxWindSpeed || w.gusts > preferences.maxWindSpeed * 1.5
+      w => w.speed > preferences.maxWindSpeed || w.gusts > preferences.maxWindSpeed
     );
-    
+
     if (dangerousWinds.length > 0) {
       safe = false;
-      warnings.push(`Wind speeds exceeding ${preferences.maxWindSpeed} knots detected`);
+      warnings.push(
+        `Wind speed or gusts exceeding ${preferences.maxWindSpeed} knots detected`
+      );
     }
     
     // Check wave heights
@@ -489,6 +562,13 @@ export class NOAAWeatherService {
       const visMatch = forecast.match(/visibility[:\s]+(\d+(?:\.\d+)?)\s*(mile|mi\b|nm|nautical)/i);
       if (visMatch) {
         distance = parseFloat(visMatch[1]);
+        // SAFETY: VisibilityData.distance is nautical miles. NWS text uses STATUTE
+        // miles ("visibility 3 miles"); 1 sm = 0.869 nm. Storing sm as nm overstates
+        // visibility ~15% — optimistic in the unsafe direction against minVisibility.
+        const unit = visMatch[2].toLowerCase();
+        if (unit === 'mile' || unit === 'mi') {
+          distance = distance * 0.868976;
+        }
       }
 
       const fractionMatch = forecast.match(/visibility[:\s]+(one\s+)?(?:quarter|half|three\s+quarter)/i);

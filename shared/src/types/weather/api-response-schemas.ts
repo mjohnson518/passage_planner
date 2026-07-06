@@ -69,6 +69,32 @@ export const NDBCObservationRowSchema = z.object({
   VIS: z.string().optional(),   // visibility (nm)
 }).passthrough();
 
+export type NDBCObservationRow = z.infer<typeof NDBCObservationRowSchema>;
+
+/**
+ * Canonical NDBC realtime2 `.txt` header column order. NDBCBuoyService does
+ * positional splitting; if the feed's column order drifts (NDBC has changed it
+ * historically) a positional parser silently misassigns fields — e.g. pressure
+ * into airTemperature. Callers MUST validate the header row against this before
+ * mapping indices. Returns true only when every expected column appears in the
+ * expected position within the parsed header tokens.
+ *
+ * SAFETY: this is the boundary check that catches feed-format drift before it
+ * corrupts wave/wind values used for hazard scoring.
+ */
+export const EXPECTED_NDBC_HEADER: readonly string[] = [
+  '#YY', 'MM', 'DD', 'hh', 'mm', 'WDIR', 'WSPD', 'GST', 'WVHT', 'DPD',
+  'APD', 'MWD', 'PRES', 'ATMP', 'WTMP', 'DEWP', 'VIS', 'PTDY', 'TIDE',
+];
+
+export function validateNDBCHeader(headerLine: string): boolean {
+  if (!headerLine) return false;
+  const tokens = headerLine.trim().split(/\s+/);
+  // Every expected column must appear at its expected index. Extra trailing
+  // columns are tolerated; missing/reordered leading columns are not.
+  return EXPECTED_NDBC_HEADER.every((col, i) => tokens[i] === col);
+}
+
 // ── OpenWeather API ─────────────────────────────────────────────────────────
 
 export const OpenWeatherCurrentSchema = z.object({

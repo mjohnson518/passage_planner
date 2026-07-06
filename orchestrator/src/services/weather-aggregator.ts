@@ -8,6 +8,39 @@
 
 import { Logger } from 'pino';
 import { UKMOForecast } from '../../../shared/src/services/UKMetOfficeService';
+import { noaaClient } from '../../../shared/src/services/noaa-api-client';
+
+/** Cardinal → degrees, matching NOAAWeatherService.parseWindDirection. Returns
+ *  undefined when the direction is unknown so the value is filtered, not
+ *  averaged as 0 (=North). */
+const CARDINAL_DEGREES: Record<string, number> = {
+  N: 0, NNE: 22.5, NE: 45, ENE: 67.5,
+  E: 90, ESE: 112.5, SE: 135, SSE: 157.5,
+  S: 180, SSW: 202.5, SW: 225, WSW: 247.5,
+  W: 270, WNW: 292.5, NW: 315, NNW: 337.5,
+};
+
+function cardinalToDegrees(direction: string): number | undefined {
+  const match = direction.match(/([NSEW]+)/i);
+  if (match) {
+    const deg = CARDINAL_DEGREES[match[1].toUpperCase()];
+    if (deg !== undefined) return deg;
+  }
+  return undefined;
+}
+
+/** Internal numeric shape createConsensus operates on. */
+interface NormalizedForecast {
+  time: Date;
+  windSpeed?: number;
+  windDirection?: number;
+  windGust?: number;
+  waveHeight?: number;
+  visibility?: number;
+  temperature?: number;
+  pressure?: number;
+  precipitation?: number;
+}
 
 export interface WeatherSource {
   name: 'noaa' | 'ukmo' | 'openweather';
@@ -153,15 +186,17 @@ export class WeatherAggregator {
   private organizeForecastsByTime(
     noaaForecast: any[] | null,
     ukmoForecast: UKMOForecast[] | null
-  ): Map<string, Array<{ source: string; data: any }>> {
-    const byTime = new Map<string, Array<{ source: string; data: any }>>();
+  ): Map<string, Array<{ source: string; data: NormalizedForecast }>> {
+    const byTime = new Map<string, Array<{ source: string; data: NormalizedForecast }>>();
 
     // Add NOAA forecasts
     if (noaaForecast) {
       for (const forecast of noaaForecast) {
-        const timeKey = this.getTimeKey(forecast.time);
+        const data = this.normalizeForecast(forecast);
+        if (!data) continue;
+        const timeKey = this.getTimeKey(data.time);
         const existing = byTime.get(timeKey) || [];
-        existing.push({ source: 'noaa', data: forecast });
+        existing.push({ source: 'noaa', data });
         byTime.set(timeKey, existing);
       }
     }
@@ -169,14 +204,66 @@ export class WeatherAggregator {
     // Add UK Met Office forecasts
     if (ukmoForecast) {
       for (const forecast of ukmoForecast) {
-        const timeKey = this.getTimeKey(forecast.time);
+        const data = this.normalizeForecast(forecast);
+        if (!data) continue;
+        const timeKey = this.getTimeKey(data.time);
         const existing = byTime.get(timeKey) || [];
-        existing.push({ source: 'ukmo', data: forecast });
+        existing.push({ source: 'ukmo', data });
         byTime.set(timeKey, existing);
       }
     }
 
     return byTime;
+  }
+
+  /**
+   * Normalize a heterogeneous source record into the numeric shape the
+   * consensus math needs. Real agent output feeds this WeatherPeriod objects
+   * (startTime: Date, windSpeed: "15 kt" string, windDirection: "SW" string),
+   * NOT the {time, windSpeed:number} shape the unit tests construct. Without
+   * this adapter getTimeKey(undefined) throws RangeError on the first record
+   * and the entire safety-critical worst-case-on-disagreement path becomes
+   * dead code. Returns null for records with no usable timestamp.
+   */
+  private normalizeForecast(raw: any): NormalizedForecast | null {
+    if (!raw) return null;
+
+    const timeVal = raw.time ?? raw.startTime;
+    if (timeVal === undefined || timeVal === null) return null;
+    const time = timeVal instanceof Date ? timeVal : new Date(timeVal);
+    if (Number.isNaN(time.getTime())) return null;
+
+    const toNum = (v: any): number | undefined =>
+      typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+
+    // Wind speed may arrive as a number (knots) or a NOAA string ("15 kt",
+    // "10 to 15 mph"). parseWindSpeed takes the worst-case max and converts mph.
+    let windSpeed: number | undefined;
+    if (typeof raw.windSpeed === 'number') {
+      windSpeed = Number.isFinite(raw.windSpeed) ? raw.windSpeed : undefined;
+    } else if (typeof raw.windSpeed === 'string') {
+      const parsed = noaaClient.parseWindSpeed(raw.windSpeed);
+      windSpeed = Number.isFinite(parsed) ? parsed : undefined;
+    }
+
+    let windDirection: number | undefined;
+    if (typeof raw.windDirection === 'number') {
+      windDirection = Number.isFinite(raw.windDirection) ? raw.windDirection : undefined;
+    } else if (typeof raw.windDirection === 'string') {
+      windDirection = cardinalToDegrees(raw.windDirection);
+    }
+
+    return {
+      time,
+      windSpeed,
+      windDirection,
+      windGust: toNum(raw.windGust) ?? toNum(raw.gusts),
+      waveHeight: toNum(raw.waveHeight) ?? toNum(raw.height),
+      visibility: toNum(raw.visibility) ?? toNum(raw.distance),
+      temperature: toNum(raw.temperature),
+      pressure: toNum(raw.pressure),
+      precipitation: toNum(raw.precipitation) ?? toNum(raw.precipitationChance) ?? undefined,
+    };
   }
 
   /**
@@ -244,10 +331,19 @@ export class WeatherAggregator {
     // planning against a benign middle that neither source actually predicts.
     // Consensus still exposes min/max/sources for UI, but the decision value
     // defaults to worst-case on disagreement.
-    const representativeWindSpeed = overallConsensus ? avgWindSpeed : Math.max(...windSpeeds);
-    const representativeWindGust = overallConsensus
-      ? avgWindGust
-      : (windGusts.length > 0 ? Math.max(...windGusts) : avgWindGust);
+    // Guard every spread against empty arrays. Real NOAA WeatherPeriods carry
+    // no gust field, so windGusts is routinely empty — Math.min([])/Math.max([])
+    // return Infinity/-Infinity and would poison every downstream consumer.
+    const hasWind = windSpeeds.length > 0;
+    const hasGusts = windGusts.length > 0;
+
+    const representativeWindSpeed = !hasWind
+      ? 0
+      : (overallConsensus ? avgWindSpeed : Math.max(...windSpeeds));
+    // Absent gust data, fall back to sustained speed rather than emitting ±Infinity.
+    const representativeWindGust = !hasGusts
+      ? representativeWindSpeed
+      : (overallConsensus ? avgWindGust : Math.max(...windGusts));
     const representativeWaveHeight = avgWaveHeight !== undefined
       ? (waveHeightConsensus ? avgWaveHeight : Math.max(...waveHeights))
       : undefined;
@@ -259,8 +355,8 @@ export class WeatherAggregator {
       time: forecasts[0].data.time,
       windSpeed: {
         value: representativeWindSpeed,
-        min: Math.min(...windSpeeds),
-        max: Math.max(...windSpeeds),
+        min: hasWind ? Math.min(...windSpeeds) : 0,
+        max: hasWind ? Math.max(...windSpeeds) : 0,
         sources: forecasts.map(f => ({ name: f.source, value: f.data.windSpeed })),
       },
       windDirection: {
@@ -269,8 +365,8 @@ export class WeatherAggregator {
       },
       windGust: {
         value: representativeWindGust,
-        min: Math.min(...windGusts),
-        max: Math.max(...windGusts),
+        min: hasGusts ? Math.min(...windGusts) : representativeWindSpeed,
+        max: hasGusts ? Math.max(...windGusts) : representativeWindSpeed,
       },
       waveHeight: representativeWaveHeight !== undefined ? {
         value: representativeWaveHeight,

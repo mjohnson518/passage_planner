@@ -470,7 +470,8 @@ describe("WeatherAgent - API Integration - SAFETY CRITICAL", () => {
         expect(result).toHaveProperty("format", "GRIB2");
         expect(result.url).toContain("nomads.ncep.noaa.gov");
         // NOMADS URL uses "0p50" resolution token (0p25, 0p50, 1p00).
-        expect(result.url).toContain("filter_gfs_0p50_deg.pl");
+        // Real NOMADS filter script has no "_deg" suffix (filter_gfs_0p50.pl).
+        expect(result.url).toContain("filter_gfs_0p50.pl");
       });
     });
 

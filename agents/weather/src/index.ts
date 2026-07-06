@@ -158,7 +158,7 @@ export class WeatherAgent extends BaseAgent {
                 endLat: { type: "number" },
                 endLon: { type: "number" },
                 departureDate: { type: "string", format: "date" },
-                durationHours: { type: "number" },
+                durationHours: { type: "number", minimum: 1 },
                 maxWindSpeed: { type: "number" },
                 maxWaveHeight: { type: "number" },
               },
@@ -168,6 +168,7 @@ export class WeatherAgent extends BaseAgent {
                 "endLat",
                 "endLon",
                 "departureDate",
+                "durationHours",
               ],
             },
           },
@@ -287,7 +288,13 @@ export class WeatherAgent extends BaseAgent {
         days,
       );
 
-      assertWeatherFresh(forecast.issuedAt);
+      // SAFETY: enforce the 1h freshness ceiling on WHEN WE FETCHED the data
+      // (fetchedAt), not the model generation time (issuedAt). NWS gridpoint
+      // runs routinely go 1-3h between regenerations, so gating on issuedAt
+      // hard-rejects perfectly valid latest-available forecasts. Model age is
+      // surfaced separately below as a transparency warning.
+      assertWeatherFresh(forecast.fetchedAt ?? forecast.issuedAt);
+      this.warnIfModelStale(forecast);
 
       return {
         content: [
@@ -340,6 +347,9 @@ export class WeatherAgent extends BaseAgent {
         longitude,
         3,
       );
+      // SAFETY: same freshness gate as get_marine_weather — a safety verdict
+      // must never be computed from stale data.
+      assertWeatherFresh(forecast.fetchedAt ?? forecast.issuedAt);
       const safetyCheck = await this.weatherService.checkSafetyConditions(
         forecast,
         { maxWindSpeed, maxWaveHeight, minVisibility },
@@ -389,10 +399,29 @@ export class WeatherAgent extends BaseAgent {
     } = args;
 
     try {
+      // SAFETY: durationHours drives the window end time. If it is missing or
+      // invalid, `windowEnd` becomes Invalid Date, every warning-overlap check
+      // silently returns false, and every step is emitted as a "safe" window.
+      // Fail loud instead.
+      if (
+        typeof durationHours !== "number" ||
+        !Number.isFinite(durationHours) ||
+        durationHours <= 0
+      ) {
+        throw new ValidationError(
+          "durationHours is required and must be a positive number of hours",
+          "durationHours",
+        );
+      }
+
       const [startForecast, endForecast] = await Promise.all([
         this.weatherService.getMarineForecast(startLat, startLon, 7),
         this.weatherService.getMarineForecast(endLat, endLon, 7),
       ]);
+
+      // SAFETY: reject stale forecasts before deriving weather windows.
+      assertWeatherFresh(startForecast.fetchedAt ?? startForecast.issuedAt);
+      assertWeatherFresh(endForecast.fetchedAt ?? endForecast.issuedAt);
 
       const windows = this.findSafeWindows(
         startForecast,
@@ -510,18 +539,78 @@ export class WeatherAgent extends BaseAgent {
     end: Date,
     preferences: any,
   ): boolean {
-    const activeWarnings = forecast.warnings.filter(
+    // Active severe/extreme warnings overlapping the window.
+    const activeWarnings = (forecast.warnings || []).filter(
       (w: any) =>
-        w.onset <= end &&
-        w.expires >= start &&
+        new Date(w.onset) <= end &&
+        new Date(w.expires) >= start &&
         (w.severity === "extreme" || w.severity === "severe"),
     );
-
     if (activeWarnings.length > 0) {
       return false;
     }
 
+    const inWindow = (t: any): boolean => {
+      const time = new Date(t);
+      return time >= start && time <= end;
+    };
+
+    // SAFETY: the presence of an NWS alert is NOT the only thing that makes a
+    // window unsafe. Enforce the caller's forecast thresholds directly, so a
+    // 40kt / 4m window with no active alert is correctly rejected.
+    const windInWindow = (forecast.windData || []).filter((w: any) =>
+      inWindow(w.time),
+    );
+    if (
+      windInWindow.some(
+        (w: any) =>
+          w.speed > preferences.maxWindSpeed ||
+          w.gusts > preferences.maxWindSpeed,
+      )
+    ) {
+      return false;
+    }
+
+    const wavesInWindow = (forecast.waveHeight || []).filter((w: any) =>
+      inWindow(w.time),
+    );
+    if (
+      wavesInWindow.some((w: any) => w.height > preferences.maxWaveHeight)
+    ) {
+      return false;
+    }
+
+    if (preferences.minVisibility != null) {
+      const visInWindow = (forecast.visibility || []).filter((v: any) =>
+        inWindow(v.time),
+      );
+      if (
+        visInWindow.some((v: any) => v.distance < preferences.minVisibility)
+      ) {
+        return false;
+      }
+    }
+
     return true;
+  }
+
+  /**
+   * Surface (do not throw) a transparency note when the model-generation time
+   * (issuedAt) is materially older than the fetch time. The freshness gate is
+   * enforced on fetchedAt; this just tells the mariner the latest available run
+   * is a few hours old so they can weigh it.
+   */
+  private warnIfModelStale(forecast: any): void {
+    const issued = forecast?.issuedAt ? new Date(forecast.issuedAt) : null;
+    if (!issued || Number.isNaN(issued.getTime())) return;
+    const ageMs = Date.now() - issued.getTime();
+    if (ageMs > MAX_WEATHER_AGE_MS) {
+      const ageHours = (ageMs / (60 * 60 * 1000)).toFixed(1);
+      forecast.dataWarnings = [
+        ...(forecast.dataWarnings || []),
+        `Latest available model run is ${ageHours}h old (generated ${issued.toISOString()}). This is the most recent forecast published; verify against official broadcasts.`,
+      ];
+    }
   }
 
   private async checkHealth(): Promise<any> {
@@ -643,7 +732,9 @@ export class WeatherAgent extends BaseAgent {
         routeWaveData.buoys.length > 0
           ? `Found ${routeWaveData.buoys.length} NDBC buoy(s) along route. ` +
             `Worst conditions: ${routeWaveData.worstConditions?.significantWaveHeight?.toFixed(1) || "N/A"}m wave height. ` +
-            `Overall hazard: ${routeWaveData.overallHazard}. Coverage: ${routeWaveData.coverage}.`
+            `Overall hazard: ${routeWaveData.overallHazard?.level ?? "unknown"}` +
+            `${routeWaveData.overallHazard?.description ? ` (${routeWaveData.overallHazard.description})` : ""}. ` +
+            `Coverage: ${routeWaveData.coverage}.`
           : "No NDBC buoy data available along this route. Wave estimates are forecast-based only.";
 
       return {

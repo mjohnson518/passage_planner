@@ -29,6 +29,7 @@ import {
   WaveData,
   WindData,
   VisibilityData,
+  rehydrateMarineForecast,
 } from "./NOAAWeatherService";
 import { CircuitBreakerFactory } from "./resilience/circuit-breaker";
 import { WEATHER_CACHE_TTL_S } from "../constants/safety-thresholds";
@@ -110,10 +111,10 @@ export class OpenMeteoWeatherService {
     const cacheKey = `openmeteo:marine:${latitude.toFixed(3)}:${longitude.toFixed(3)}:${forecastDays}`;
     const cached = await this.cache.get<MarineWeatherForecast>(cacheKey);
     if (cached) {
-      return {
-        ...cached,
-        issuedAt: new Date(cached.issuedAt),
-      };
+      // SAFETY: rehydrate ALL Date fields (periods[].startTime/endTime,
+      // windData/waveHeight/visibility[].time), not just issuedAt — a cache
+      // read JSON-parses every Date into a string.
+      return rehydrateMarineForecast(cached);
     }
 
     const [weather, marine] = await Promise.all([
@@ -154,7 +155,10 @@ export class OpenMeteoWeatherService {
       ].join(","),
       wind_speed_unit: "kn",
       temperature_unit: "fahrenheit",
-      timezone: "auto",
+      // Request UTC (not `auto`): `auto` returns naive local strings with no
+      // offset, so `new Date(t)` reinterprets them in the server's timezone and
+      // the freshness/window comparisons drift. We append `Z` on parse.
+      timezone: "UTC",
       forecast_days: forecastDays,
     });
   }
@@ -175,7 +179,7 @@ export class OpenMeteoWeatherService {
         "swell_wave_height",
         "swell_wave_period",
       ].join(","),
-      timezone: "auto",
+      timezone: "UTC",
       forecast_days: forecastDays,
     });
   }
@@ -195,11 +199,12 @@ export class OpenMeteoWeatherService {
       const gust = hourly.wind_gusts_10m?.[i] ?? wind * 1.3;
       const temp = hourly.temperature_2m?.[i] ?? NaN;
       const pop = hourly.precipitation_probability?.[i];
-      const hour = new Date(t).getUTCHours();
+      const start = parseOpenMeteoUtc(t);
+      const hour = start.getUTCHours();
       const isDaytime = hour >= 6 && hour < 18;
       return {
-        startTime: new Date(t),
-        endTime: new Date(new Date(t).getTime() + 60 * 60 * 1000),
+        startTime: start,
+        endTime: new Date(start.getTime() + 60 * 60 * 1000),
         temperature: Math.round(temp),
         temperatureUnit: "F",
         windSpeed: `${Math.round(wind)} kt`,
@@ -212,7 +217,7 @@ export class OpenMeteoWeatherService {
     });
 
     const windData: WindData[] = times.map((t, i) => ({
-      time: new Date(t),
+      time: parseOpenMeteoUtc(t),
       speed: hourly.wind_speed_10m?.[i] ?? 0,
       gusts:
         hourly.wind_gusts_10m?.[i] ?? (hourly.wind_speed_10m?.[i] ?? 0) * 1.3,
@@ -223,7 +228,7 @@ export class OpenMeteoWeatherService {
     const visibility: VisibilityData[] = times.map((t, i) => {
       const visMeters = hourly.visibility?.[i] ?? 16000;
       return {
-        time: new Date(t),
+        time: parseOpenMeteoUtc(t),
         distance: visMeters / 1852, // m → nm
         conditions:
           visMeters < 1000 ? "fog" : visMeters < 5000 ? "haze" : "clear",
@@ -232,7 +237,7 @@ export class OpenMeteoWeatherService {
 
     const waveHeight: WaveData[] = marine?.hourly?.time
       ? marine.hourly.time.map((t: string, i: number) => ({
-          time: new Date(t),
+          time: parseOpenMeteoUtc(t),
           height: marine.hourly.wave_height?.[i] ?? 0,
           period: marine.hourly.wave_period?.[i] ?? 0,
           direction: marine.hourly.wave_direction?.[i] ?? 0,
@@ -250,6 +255,7 @@ export class OpenMeteoWeatherService {
     return {
       location: { latitude, longitude },
       issuedAt: new Date(),
+      fetchedAt: new Date(), // freshness gate uses this
       periods,
       warnings: [], // Open-Meteo does not publish marine warnings.
       waveHeight,
@@ -282,6 +288,19 @@ export class OpenMeteoWeatherService {
     }
 
     const modelsParam = models.join(",");
+
+    // The MARINE endpoint does NOT accept atmospheric model IDs (gfs_seamless,
+    // ecmwf_ifs025, …). Querying it with them returns all-null wave arrays with
+    // unit "undefined". Map each atmospheric model to its corresponding wave
+    // model so we get REAL per-model wave data; models with no wave counterpart
+    // simply carry no wave series (honest absence, not a fabricated coverage claim).
+    const waveModelByModel = new Map<string, string>();
+    for (const m of models) {
+      const wm = mapToWaveModel(m);
+      if (wm) waveModelByModel.set(m, wm);
+    }
+    const waveModelsParam = [...new Set(waveModelByModel.values())].join(",");
+
     const [weather, marine] = await Promise.all([
       this.weatherBreaker.fire({
         latitude,
@@ -295,32 +314,36 @@ export class OpenMeteoWeatherService {
         models: modelsParam,
         wind_speed_unit: "kn",
         temperature_unit: "fahrenheit",
-        timezone: "auto",
+        timezone: "UTC",
         forecast_days: forecastDays,
       }),
-      this.marineBreaker
-        .fire({
-          latitude,
-          longitude,
-          hourly: ["wave_height"].join(","),
-          models: modelsParam,
-          timezone: "auto",
-          forecast_days: forecastDays,
-        })
-        .catch((err) => {
-          this.logger.warn(
-            { err, latitude, longitude },
-            "Open-Meteo multi-model marine fetch failed; returning weather-only",
-          );
-          return null;
-        }),
+      waveModelsParam.length === 0
+        ? Promise.resolve(null)
+        : this.marineBreaker
+            .fire({
+              latitude,
+              longitude,
+              hourly: ["wave_height"].join(","),
+              models: waveModelsParam,
+              timezone: "UTC",
+              forecast_days: forecastDays,
+            })
+            .catch((err) => {
+              this.logger.warn(
+                { err, latitude, longitude },
+                "Open-Meteo multi-model marine fetch failed; returning weather-only",
+              );
+              return null;
+            }),
     ]);
 
     const hourly = (weather as { hourly?: Record<string, unknown> } | null)
       ?.hourly;
-    const times: string[] = Array.isArray(hourly?.time)
+    const rawTimes: string[] = Array.isArray(hourly?.time)
       ? (hourly.time as string[])
       : [];
+    // Mark naive UTC strings with `Z` so downstream `new Date(iso)` is correct.
+    const times: string[] = rawTimes.map(toUtcIso);
 
     const marineHourly = (marine as { hourly?: Record<string, unknown> } | null)
       ?.hourly;
@@ -335,8 +358,14 @@ export class OpenMeteoWeatherService {
       // If a model returned no wind data at all, skip it entirely — Open-Meteo
       // sometimes silently drops models for locations they don't cover well.
       if (winds.length === 0) continue;
-      const waves = pickArray(marineHourly, `wave_height_${model}`);
-      if (waves.length > 0) modelsWithWaves.push(model);
+      const waveModel = waveModelByModel.get(model);
+      const waves = waveModel
+        ? pickArray(marineHourly, `wave_height_${waveModel}`)
+        : [];
+      // Gate on the presence of at least one FINITE value — an array full of
+      // NaN/null (the failure mode we are fixing) must NOT count as coverage.
+      const hasWaves = waves.some((v) => Number.isFinite(v));
+      if (hasWaves) modelsWithWaves.push(model);
       out.push({
         model,
         time: times,
@@ -344,7 +373,7 @@ export class OpenMeteoWeatherService {
         windGustKt: gusts.length > 0 ? gusts : winds.map((w) => w * 1.3),
         windDirectionDeg: dirs,
         temperatureF: temps,
-        waveHeightM: waves.length > 0 ? waves : undefined,
+        waveHeightM: hasWaves ? waves : undefined,
       });
     }
 
@@ -412,4 +441,33 @@ function pickArray(
   return raw.map((v) =>
     v === null || v === undefined || v === "" ? NaN : Number(v),
   );
+}
+
+/**
+ * Open-Meteo with `timezone=UTC` returns naive ISO strings with no offset
+ * designator (e.g. "2026-07-05T12:00"). Marking them `Z` makes `new Date`
+ * interpret them as UTC instead of the server's local timezone.
+ */
+export function toUtcIso(t: string): string {
+  return /([zZ]|[+-]\d{2}:?\d{2})$/.test(t) ? t : `${t}Z`;
+}
+
+function parseOpenMeteoUtc(t: string): Date {
+  return new Date(toUtcIso(t));
+}
+
+/**
+ * Map an Open-Meteo ATMOSPHERIC model id to the corresponding MARINE wave
+ * model id. The marine endpoint rejects atmospheric ids (returns all-null
+ * wave arrays). Returns null when there is no known wave counterpart, in
+ * which case that model carries no wave series rather than a fabricated one.
+ */
+function mapToWaveModel(model: string): string | null {
+  const m = model.toLowerCase();
+  if (m.includes("gfs") || m.includes("ncep")) return "ncep_gfswave025";
+  if (m.includes("ecmwf")) return "ecmwf_wam025";
+  if (m.includes("icon") || m.includes("dwd")) return "gwam";
+  if (m.includes("meteofrance") || m.includes("arpege"))
+    return "meteofrance_wave";
+  return null;
 }
