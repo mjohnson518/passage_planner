@@ -93,8 +93,13 @@ export class HazardQueryService {
       opts.since ?? new Date(Date.now() - 1000 * 60 * 60 * 24 * 365 * 2);
     const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
-    const client = await pool.connect();
+    // NOTE: pool.connect() is INSIDE the try. A connection failure (DB down,
+    // bad role, pool exhausted) must degrade to "no hazards", never reject
+    // unhandled — an unhandled rejection here triggers process.exit(1) in
+    // index.ts and takes the whole orchestrator down mid-plan.
+    let client: import("pg").PoolClient | undefined;
     try {
+      client = await pool.connect();
       // Per-query timeout so a slow DB cannot stall the whole plan.
       // SET LOCAL only takes effect inside a transaction block — outside one
       // PostgreSQL ignores it with a warning, so the timeout was never applied.
@@ -133,10 +138,12 @@ export class HazardQueryService {
     } catch (error) {
       // Roll back so the timed-out/failed transaction doesn't leak into the
       // pooled connection's next use.
-      try {
-        await client.query("ROLLBACK");
-      } catch {
-        /* connection already broken — release() below discards it */
+      if (client) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          /* connection already broken — release() below discards it */
+        }
       }
       this.logger.error(
         { error, waypointCount: waypoints.length },
@@ -149,7 +156,7 @@ export class HazardQueryService {
           error instanceof Error ? error.message : "unknown_db_error",
       };
     } finally {
-      client.release();
+      if (client) client.release();
     }
   }
 }

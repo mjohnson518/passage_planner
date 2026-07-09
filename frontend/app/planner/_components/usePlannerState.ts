@@ -19,6 +19,57 @@ import { isInCoverage } from "../../../lib/coverage";
 import { useSocket } from "../../contexts/SocketContext";
 import type { PlannerFormData, Waypoint } from "./planner-form-types";
 
+// --- Departure time handling ------------------------------------------------
+// Weather windows, tide lookups, and ETAs all chain from the departure
+// instant server-side, so it MUST be sent explicitly — omitting it makes the
+// orchestrator plan against "now", which is wrong for any future departure.
+
+/** Max age a departure may be in the past before we refuse to plan. Planning
+ *  against a stale departure fetches weather/tides for a window that has
+ *  already passed — reject rather than silently substituting "now". */
+const MAX_PAST_DEPARTURE_MS = 60 * 60 * 1000;
+
+/**
+ * Combine the form's departure date with an optional "HH:mm" (24h, local)
+ * time-of-day. With no explicit time the date's own time components are used
+ * (the form default is `new Date()` — "now"; a calendar pick yields local
+ * midnight). A malformed explicit time returns an Invalid Date so validation
+ * rejects it instead of guessing.
+ */
+export function combineDeparture(
+  departureDate: Date,
+  departureTime?: string,
+): Date {
+  const combined = new Date(departureDate.getTime());
+  if (departureTime !== undefined && departureTime.trim() !== "") {
+    const match = /^(\d{1,2}):(\d{2})$/.exec(departureTime.trim());
+    const hours = match ? Number(match[1]) : NaN;
+    const minutes = match ? Number(match[2]) : NaN;
+    if (!match || hours > 23 || minutes > 59) {
+      return new Date(NaN);
+    }
+    combined.setHours(hours, minutes, 0, 0);
+  }
+  return combined;
+}
+
+/**
+ * Returns an actionable error message when the combined departure cannot be
+ * planned (invalid, or more than 1h in the past), else null.
+ */
+export function validateDeparture(departure: Date): string | null {
+  if (Number.isNaN(departure.getTime())) {
+    return "Departure date/time is invalid. Re-select the departure date before planning.";
+  }
+  if (departure.getTime() < Date.now() - MAX_PAST_DEPARTURE_MS) {
+    return (
+      "Departure time is more than 1 hour in the past. Pick a future date " +
+      "(the calendar sets midnight), or leave the default for an immediate departure."
+    );
+  }
+  return null;
+}
+
 // --- Planning options (opt-in feature toggles) -----------------------------
 // These flags/selections are conceptually one slice ("how should this passage
 // be planned?") and several change together as the user configures a run, so
@@ -377,6 +428,18 @@ export function usePlannerState() {
       );
     }
 
+    // Combine date + optional time-of-day and validate BEFORE submitting —
+    // never silently plan against "now" when the picked departure is bad.
+    const departureAt = combineDeparture(
+      formData.departureDate,
+      formData.departureTime,
+    );
+    const departureError = validateDeparture(departureAt);
+    if (departureError) {
+      toast.error(departureError);
+      return;
+    }
+
     setLoading(true);
     setPassagePlan(null);
 
@@ -387,6 +450,7 @@ export function usePlannerState() {
           latitude: formData.departureCoords.latitude,
           longitude: formData.departureCoords.longitude,
           name: formData.departure,
+          time: departureAt.toISOString(),
         },
         destination: {
           latitude: formData.destinationCoords.latitude,
@@ -434,8 +498,10 @@ export function usePlannerState() {
           cmp.bestIndex ?? cmp.candidates.findIndex((c) => c.status === "ok");
         setSelectedCompareIndex(initialIdx >= 0 ? initialIdx : null);
         const selected = initialIdx >= 0 ? cmp.candidates[initialIdx] : null;
-        if (selected && selected.status === "ok") {
-          setPassagePlan(selected.plan);
+        // Render the MAPPED analyze shape (`analysis`), never the raw
+        // internal `plan` — the results renderer crashes on the raw shape.
+        if (selected && selected.status === "ok" && selected.analysis) {
+          setPassagePlan(selected.analysis);
           toast.success(
             `Compared ${cmp.candidates.length} windows. Showing ${cmp.bestIndex === initialIdx ? "best" : "first available"} candidate.`,
           );
@@ -477,9 +543,11 @@ export function usePlannerState() {
 
   const selectCompareCandidate = (idx: number) => {
     const candidate = comparison?.candidates[idx];
-    if (candidate && candidate.status === "ok") {
+    // `analysis` is the analyze-endpoint shape the renderer expects; the raw
+    // `plan` field crashes it.
+    if (candidate && candidate.status === "ok" && candidate.analysis) {
       setSelectedCompareIndex(idx);
-      setPassagePlan(candidate.plan);
+      setPassagePlan(candidate.analysis);
     }
   };
 

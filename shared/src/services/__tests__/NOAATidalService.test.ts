@@ -47,13 +47,15 @@ describe("NOAATidalService - SAFETY-CRITICAL Integration Tests", () => {
 
     // Clear test caches (cache keys use toFixed(2) for coordinates)
     // TEST_COORDINATES.BOSTON: 42.3601, -71.0589 → "42.36:-71.06"
-    await cache.delete("tidal:stations:42.36:-71.06:50");
-    await cache.delete("tidal:stations:42.35:-71.05:50");
+    // Station-list keys are versioned (":v2") to bypass entries poisoned by
+    // the pre-fix boolean-filter bug.
+    await cache.delete("tidal:stations:v2:42.36:-71.06:50");
+    await cache.delete("tidal:stations:v2:42.35:-71.05:50");
     await cache.delete(
       "tidal:predictions:8443970:2024-01-20T00:00:00.000Z:2024-01-21T00:00:00.000Z",
     );
-    await cache.delete("tidal:stations:fallback");
-    await cache.delete("tidal:all_stations");
+    await cache.delete("tidal:stations:fallback:v2");
+    await cache.delete("tidal:all_stations:v2");
 
     tidalService = new NOAATidalService(cache, logger);
   });
@@ -78,7 +80,7 @@ describe("NOAATidalService - SAFETY-CRITICAL Integration Tests", () => {
       }));
 
       // Pre-compute the cache key used by findNearestStations
-      const cacheKey = `tidal:stations:${TEST_COORDINATES.BOSTON.lat.toFixed(2)}:${TEST_COORDINATES.BOSTON.lon.toFixed(2)}:50`;
+      const cacheKey = `tidal:stations:v2:${TEST_COORDINATES.BOSTON.lat.toFixed(2)}:${TEST_COORDINATES.BOSTON.lon.toFixed(2)}:50`;
       await cache.setWithTTL(cacheKey, formattedStations, 86400);
 
       const stations = await tidalService.findNearestStations(
@@ -126,12 +128,12 @@ describe("NOAATidalService - SAFETY-CRITICAL Integration Tests", () => {
       await tidalService.findNearestStations(42.35, -71.05, 50);
 
       // Check cache
-      const cached = await cache.get("tidal:stations:42.35:-71.05:50");
+      const cached = await cache.get("tidal:stations:v2:42.35:-71.05:50");
       expect(cached).toBeDefined();
 
       // Verify TTL is 30 days
       const metadata = await cache.getWithMetadata(
-        "tidal:stations:42.35:-71.05:50",
+        "tidal:stations:v2:42.35:-71.05:50",
       );
       if (metadata) {
         expect(metadata.ttl).toBeGreaterThan(2500000); // Should be ~30 days (2592000s)

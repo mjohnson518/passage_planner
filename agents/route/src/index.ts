@@ -360,7 +360,12 @@ Estimated duration: ${(totalDistance / speed).toFixed(1)} hours`,
     const waypointList = route.waypoints
       .map((wp, idx) => {
         const coords = this.routingEngine.formatWaypoint(wp);
-        const eta = wp.eta ? wp.eta.toISOString() : "N/A";
+        // wp.eta is a Date on a fresh compute, but an ISO STRING when this
+        // Route came back from the cache (CacheManager JSON-parses). Normalise
+        // through new Date() so a cache hit doesn't crash on .toISOString().
+        const etaDate = wp.eta ? new Date(wp.eta as any) : null;
+        const eta =
+          etaDate && !isNaN(etaDate.getTime()) ? etaDate.toISOString() : "N/A";
         return `${wp.name || `WP${idx}`}: ${coords} | ${wp.distance.toFixed(1)}nm | ${wp.bearing.toFixed(0)}°T | ETA: ${eta}`;
       })
       .join("\n");

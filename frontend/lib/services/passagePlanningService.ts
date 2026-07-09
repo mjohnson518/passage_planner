@@ -37,6 +37,10 @@ export interface PassagePlanningRequest {
     latitude: number;
     longitude: number;
     name?: string;
+    /** ISO-8601 departure instant. ETAs, weather windows, and tide lookups
+     *  chain from this server-side — omitting it makes the orchestrator
+     *  assume "now". */
+    time?: string;
   };
   destination: {
     latitude: number;
@@ -407,7 +411,14 @@ export async function planPassage(
 export interface CandidateResultOk {
   departureTime: string;
   status: "ok";
+  /** RAW internal orchestrator plan — NOT the /analyze response shape. The
+   *  results renderer must never receive this; it only overlaps the analyze
+   *  shape on a few summary fields (used by the comparison cards). */
   plan: PassagePlanningResponse;
+  /** The candidate mapped through the same shape POST
+   *  /api/passage-planning/analyze returns (backend
+   *  `mapPlanToAnalyzeResponse`) — use THIS for the main results view. */
+  analysis: PassagePlanningResponse;
 }
 
 export interface CandidateResultError {

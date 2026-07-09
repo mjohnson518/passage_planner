@@ -235,20 +235,44 @@ export class OpenMeteoWeatherService {
       };
     });
 
-    const waveHeight: WaveData[] = marine?.hourly?.time
-      ? marine.hourly.time.map((t: string, i: number) => ({
-          time: parseOpenMeteoUtc(t),
-          height: marine.hourly.wave_height?.[i] ?? 0,
-          period: marine.hourly.wave_period?.[i] ?? 0,
-          direction: marine.hourly.wave_direction?.[i] ?? 0,
-        }))
-      : [];
+    // Finite-gate wave rows (same pattern as getMultiModelMarineForecast):
+    // Open-Meteo returns null wave rows beyond the wave-model horizon
+    // (~day 10, live-verified). SAFETY: a null hour must be ABSENT wave data,
+    // never a fabricated 0.0 m flat calm.
+    const marineTimes: string[] = marine?.hourly?.time ?? [];
+    const waveHeight: WaveData[] = [];
+    for (let i = 0; i < marineTimes.length; i++) {
+      const height = marine.hourly.wave_height?.[i];
+      if (!Number.isFinite(height)) continue;
+      const period = marine.hourly.wave_period?.[i];
+      const direction = marine.hourly.wave_direction?.[i];
+      waveHeight.push({
+        time: parseOpenMeteoUtc(marineTimes[i]),
+        height: height as number,
+        // NaN (not 0) for missing period/direction on a row we keep — 0 would
+        // fabricate a 0 s period / due-north wave train.
+        period: Number.isFinite(period) ? (period as number) : NaN,
+        direction: Number.isFinite(direction) ? (direction as number) : NaN,
+      });
+    }
 
     const dataWarnings: string[] = [];
     if (!marine) {
       dataWarnings.push(
         "Open-Meteo marine wave data unavailable at this location " +
           "(possibly inland or polar). Wind and weather data still apply.",
+      );
+    } else if (marineTimes.length > 0 && waveHeight.length === 0) {
+      dataWarnings.push(
+        "Open-Meteo returned no valid wave heights at this location — " +
+          "sea state unverified. Wind and weather data still apply.",
+      );
+    } else if (waveHeight.length < marineTimes.length) {
+      const lastValid = waveHeight[waveHeight.length - 1].time;
+      dataWarnings.push(
+        `Wave forecast coverage ends ${lastValid.toISOString()} — ` +
+          `${marineTimes.length - waveHeight.length} forecast hour(s) beyond the ` +
+          "wave-model horizon have no wave data (sea state unverified, not flat calm).",
       );
     }
 

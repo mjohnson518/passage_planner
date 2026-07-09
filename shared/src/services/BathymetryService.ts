@@ -8,20 +8,51 @@
  * Incorrect depth data can lead to serious maritime incidents.
  */
 
-import axios from 'axios';
-import { Logger } from 'pino';
+import axios from "axios";
+import { Logger } from "pino";
 
-export interface DepthResult {
+export type DepthNoDataReason =
+  /** ETOPO grid cell is land/intertidal (elevation >= 0). At 15-arc-second
+   *  (~450 m) resolution a geocoded harbor endpoint frequently sits on a land
+   *  pixel even though the berth itself is in water — this is NOT a 0 ft
+   *  sounding. */
+  | "land_or_intertidal_grid_cell"
+  /** Source answered but reported a no-data / non-numeric value. */
+  | "no_data_value"
+  /** Every configured depth source failed or had no coverage. */
+  | "all_sources_failed";
+
+/** A verified water-depth sounding. */
+export interface DepthSounding {
+  available: true;
   latitude: number;
   longitude: number;
-  depth: number; // Depth in meters (positive = water depth, negative = land elevation)
+  depth: number; // Water depth in meters (>= 0; 0 = genuine awash/drying sounding)
   depthFeet: number; // Depth converted to feet
   source: string;
-  confidence: 'high' | 'medium' | 'low' | 'unknown';
+  confidence: "high" | "medium" | "low";
   timestamp: Date;
   gridResolution?: string;
   chartDatum: string;
 }
+
+/**
+ * SAFETY CRITICAL: distinct "no verified depth data" outcome. This must NEVER
+ * be collapsed to a 0 ft (or NaN) depth — doing so fabricates grounding
+ * criticals on land-adjacent pixels and destroys the real NO-GO signal.
+ */
+export interface DepthNoData {
+  available: false;
+  latitude: number;
+  longitude: number;
+  reason: DepthNoDataReason;
+  source: string;
+  confidence: "unknown";
+  timestamp: Date;
+  chartDatum: "unknown";
+}
+
+export type DepthResult = DepthSounding | DepthNoData;
 
 export interface BathymetryQueryOptions {
   /** Prefer cached data if available and fresh (default: true) */
@@ -29,7 +60,7 @@ export interface BathymetryQueryOptions {
   /** Maximum age of cached data in seconds (default: 86400 - 24 hours) */
   maxCacheAge?: number;
   /** Minimum acceptable confidence level (default: 'low') */
-  minConfidence?: 'high' | 'medium' | 'low' | 'unknown';
+  minConfidence?: "high" | "medium" | "low" | "unknown";
 }
 
 interface CachedDepth {
@@ -47,13 +78,14 @@ export class BathymetryService {
   private readonly CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours - depth data changes slowly
 
   // NOAA ETOPO API endpoints
-  private readonly NOAA_ETOPO_URL = 'https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_global_mosaic/ImageServer/identify';
+  private readonly NOAA_ETOPO_URL =
+    "https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_global_mosaic/ImageServer/identify";
 
   // OpenSeaMap depth API (fallback)
-  private readonly OPENSEAMAP_URL = 'https://depth.openseamap.org/getDepth';
+  private readonly OPENSEAMAP_URL = "https://depth.openseamap.org/getDepth";
 
   constructor(logger: Logger) {
-    this.logger = logger.child({ service: 'BathymetryService' });
+    this.logger = logger.child({ service: "BathymetryService" });
   }
 
   /**
@@ -70,41 +102,65 @@ export class BathymetryService {
   async getDepth(
     latitude: number,
     longitude: number,
-    options: BathymetryQueryOptions = {}
+    options: BathymetryQueryOptions = {},
   ): Promise<DepthResult> {
     const {
       useCache = true,
       maxCacheAge = 86400,
-      minConfidence = 'low',
+      minConfidence = "low",
     } = options;
 
     // Validate coordinates
     if (latitude < -90 || latitude > 90) {
-      throw new Error(`Invalid latitude: ${latitude}. Must be between -90 and 90.`);
+      throw new Error(
+        `Invalid latitude: ${latitude}. Must be between -90 and 90.`,
+      );
     }
     if (longitude < -180 || longitude > 180) {
-      throw new Error(`Invalid longitude: ${longitude}. Must be between -180 and 180.`);
+      throw new Error(
+        `Invalid longitude: ${longitude}. Must be between -180 and 180.`,
+      );
     }
 
     // Check cache first
     const cacheKey = this.getCacheKey(latitude, longitude);
     if (useCache) {
       const cached = this.cache.get(cacheKey);
-      if (cached && (Date.now() - cached.fetchedAt) < (maxCacheAge * 1000)) {
-        this.logger.debug({ latitude, longitude }, 'Returning cached depth data');
+      if (cached && Date.now() - cached.fetchedAt < maxCacheAge * 1000) {
+        this.logger.debug(
+          { latitude, longitude },
+          "Returning cached depth data",
+        );
         return cached.result;
       }
     }
 
-    // Try primary source: NOAA ETOPO
+    // Try primary source: NOAA ETOPO. A typed no-data answer (land pixel /
+    // NoData cell) is remembered but does NOT short-circuit the fallback —
+    // OpenSeaMap crowd-sourced soundings often exist inside harbors whose
+    // coarse ETOPO cell reads as land.
+    let noData: DepthNoData | null = null;
     try {
       const result = await this.fetchFromNOAAETOPO(latitude, longitude);
-      if (result && this.meetsConfidenceThreshold(result.confidence, minConfidence)) {
-        this.cacheResult(cacheKey, result);
-        return result;
+      if (result) {
+        if (
+          result.available &&
+          this.meetsConfidenceThreshold(result.confidence, minConfidence)
+        ) {
+          this.cacheResult(cacheKey, result);
+          return result;
+        }
+        // Explicit `=== false` (not `!`): truthiness checks do not narrow
+        // discriminated unions under the orchestrator's non-strict tsconfig.
+        if (result.available === false) {
+          noData = result;
+        }
       }
     } catch (error) {
-      this.logger.warn({ error, latitude, longitude }, 'NOAA ETOPO query failed, trying fallback');
+      this.logger.warn(
+        { error, latitude, longitude },
+        "NOAA ETOPO query failed, trying fallback",
+      );
     }
 
     // Fallback: OpenSeaMap
@@ -115,21 +171,38 @@ export class BathymetryService {
         return result;
       }
     } catch (error) {
-      this.logger.warn({ error, latitude, longitude }, 'OpenSeaMap query failed');
+      this.logger.warn(
+        { error, latitude, longitude },
+        "OpenSeaMap query failed",
+      );
     }
 
-    // If all sources fail, return unknown depth with warning
-    this.logger.error({ latitude, longitude }, 'CRITICAL: All depth data sources failed');
+    if (noData) {
+      // Definitive no-data answer from the grid (stable — safe to cache).
+      // SAFETY: never return 0 depth for a point without a verified sounding.
+      this.logger.warn(
+        { latitude, longitude, reason: noData.reason },
+        "No verified depth data at point — returning typed no-data outcome",
+      );
+      this.cacheResult(cacheKey, noData);
+      return noData;
+    }
+
+    // If all sources fail, return typed no-data outcome (transient — not cached).
+    this.logger.error(
+      { latitude, longitude },
+      "CRITICAL: All depth data sources failed",
+    );
 
     return {
+      available: false,
       latitude,
       longitude,
-      depth: NaN,
-      depthFeet: NaN,
-      source: 'none',
-      confidence: 'unknown',
+      reason: "all_sources_failed",
+      source: "none",
+      confidence: "unknown",
       timestamp: new Date(),
-      chartDatum: 'unknown',
+      chartDatum: "unknown",
     };
   }
 
@@ -139,7 +212,7 @@ export class BathymetryService {
    */
   async getDepthsAlongRoute(
     waypoints: Array<{ latitude: number; longitude: number }>,
-    options: BathymetryQueryOptions = {}
+    options: BathymetryQueryOptions = {},
   ): Promise<DepthResult[]> {
     const results: DepthResult[] = [];
 
@@ -149,14 +222,14 @@ export class BathymetryService {
       const batch = waypoints.slice(i, i + batchSize);
 
       const batchResults = await Promise.all(
-        batch.map(wp => this.getDepth(wp.latitude, wp.longitude, options))
+        batch.map((wp) => this.getDepth(wp.latitude, wp.longitude, options)),
       );
 
       results.push(...batchResults);
 
       // Rate limiting: wait 100ms between batches
       if (i + batchSize < waypoints.length) {
-        await new Promise(resolve => setTimeout(resolve, 100));
+        await new Promise((resolve) => setTimeout(resolve, 100));
       }
     }
 
@@ -169,7 +242,7 @@ export class BathymetryService {
    */
   async findMinimumDepthAlongRoute(
     waypoints: Array<{ latitude: number; longitude: number }>,
-    sampleInterval: number = 0.01 // ~1km intervals
+    sampleInterval: number = 0.01, // ~1km intervals
   ): Promise<{
     minimumDepth: DepthResult;
     allDepths: DepthResult[];
@@ -177,9 +250,9 @@ export class BathymetryService {
       waypointsChecked: number;
       averageDepth: number;
       shallowAreas: number;
-      /** Samples at 0 m (land / drying / awash) — treated as grounding hazards */
+      /** Verified 0 m soundings (drying / awash) — treated as grounding hazards */
       groundingHazards: number;
-      /** Samples with no depth data (NaN) — coverage gaps, sea state unverified */
+      /** Samples with no verified depth data — coverage gaps, depth unverified */
       unknownSamples: number;
     };
   }> {
@@ -198,7 +271,8 @@ export class BathymetryService {
         const fraction = j / numSamples;
         samplePoints.push({
           latitude: start.latitude + (end.latitude - start.latitude) * fraction,
-          longitude: start.longitude + (end.longitude - start.longitude) * fraction,
+          longitude:
+            start.longitude + (end.longitude - start.longitude) * fraction,
         });
       }
     }
@@ -210,11 +284,12 @@ export class BathymetryService {
     const allDepths = await this.getDepthsAlongRoute(samplePoints);
 
     // Find minimum depth
-    // SAFETY CRITICAL: a 0 m sample means land / drying / awash — the shallowest
-    // possible grounding hazard. It must be included in the minimum, not skipped.
-    // NaN samples are unknown coverage gaps and are surfaced so callers know the
-    // analysis is incomplete rather than silently treating gaps as deep water.
-    let minimumDepth = allDepths[0];
+    // SAFETY CRITICAL: a VERIFIED 0 m sounding (drying / awash) is the
+    // shallowest possible grounding hazard and must be included in the minimum.
+    // No-data samples (available: false) are unknown coverage gaps and are
+    // surfaced so callers know the analysis is incomplete rather than silently
+    // treating gaps as deep water — or, worse, as 0 ft groundings.
+    let minimumDepth: DepthResult = allDepths[0];
     let totalDepth = 0;
     let validCount = 0;
     let shallowAreas = 0;
@@ -223,13 +298,15 @@ export class BathymetryService {
     const SHALLOW_THRESHOLD_METERS = 10; // 10 meters = ~33 feet
 
     for (const depth of allDepths) {
-      if (isNaN(depth.depth)) {
+      // Explicit `=== false` (not `!`): truthiness checks do not narrow
+      // discriminated unions under the orchestrator's non-strict tsconfig.
+      if (depth.available === false) {
         unknownSamples++;
         continue; // Unknown — cannot be used as a minimum or in the average.
       }
 
       if (depth.depth === 0) {
-        // Land / drying bank / awash — grounding hazard and shallowest possible.
+        // Verified drying bank / awash — grounding hazard and shallowest possible.
         groundingHazards++;
         shallowAreas++;
       } else {
@@ -240,8 +317,11 @@ export class BathymetryService {
         }
       }
 
-      // Track the shallowest KNOWN sample, including 0 m grounding points.
-      if (isNaN(minimumDepth.depth) || depth.depth < minimumDepth.depth) {
+      // Track the shallowest VERIFIED sample, including 0 m grounding points.
+      if (
+        minimumDepth.available === false ||
+        depth.depth < minimumDepth.depth
+      ) {
         minimumDepth = depth;
       }
     }
@@ -264,16 +344,16 @@ export class BathymetryService {
    */
   private async fetchFromNOAAETOPO(
     latitude: number,
-    longitude: number
+    longitude: number,
   ): Promise<DepthResult | null> {
     try {
       const response = await axios.get(this.NOAA_ETOPO_URL, {
         params: {
           geometry: JSON.stringify({ x: longitude, y: latitude }),
-          geometryType: 'esriGeometryPoint',
+          geometryType: "esriGeometryPoint",
           returnGeometry: false,
           returnCatalogItems: false,
-          f: 'json',
+          f: "json",
         },
         timeout: 10000,
       });
@@ -281,27 +361,53 @@ export class BathymetryService {
       if (response.data && response.data.value !== undefined) {
         const elevationMeters = parseFloat(response.data.value);
 
-        // Positive values = land elevation above sea level
-        // Negative values = water depth below sea level
-        // For bathymetry, we want the absolute value of negative numbers
-        const depthMeters = elevationMeters < 0 ? Math.abs(elevationMeters) : 0;
+        // ETOPO returns the literal string "NoData" (or other non-numeric
+        // values) for cells with no model coverage. parseFloat → NaN.
+        // SAFETY: this is NO DATA, never a 0 ft depth.
+        if (!Number.isFinite(elevationMeters)) {
+          return this.buildNoData(
+            latitude,
+            longitude,
+            "no_data_value",
+            "NOAA ETOPO",
+          );
+        }
+
+        // Positive values = land elevation above sea level.
+        // SAFETY: a land/intertidal grid cell is NOT a verified 0 ft sounding —
+        // at 15-arc-second (~450 m) resolution, geocoded harbor endpoints
+        // routinely land on land pixels while the actual berth is in water.
+        // Report "no verified depth" so the safety layer warns instead of
+        // fabricating a grounding critical.
+        if (elevationMeters >= 0) {
+          return this.buildNoData(
+            latitude,
+            longitude,
+            "land_or_intertidal_grid_cell",
+            "NOAA ETOPO",
+          );
+        }
+
+        // Negative values = water depth below sea level.
+        const depthMeters = Math.abs(elevationMeters);
 
         return {
+          available: true,
           latitude,
           longitude,
           depth: depthMeters,
           depthFeet: depthMeters * 3.28084, // Convert to feet
-          source: 'NOAA ETOPO',
-          confidence: depthMeters > 0 ? 'high' : 'medium',
+          source: "NOAA ETOPO",
+          confidence: "high",
           timestamp: new Date(),
-          gridResolution: '15 arc-second',
-          chartDatum: 'MSL', // Mean Sea Level
+          gridResolution: "15 arc-second",
+          chartDatum: "MSL", // Mean Sea Level
         };
       }
 
       return null;
     } catch (error) {
-      this.logger.error({ error, latitude, longitude }, 'NOAA ETOPO API error');
+      this.logger.error({ error, latitude, longitude }, "NOAA ETOPO API error");
       throw error;
     }
   }
@@ -311,7 +417,7 @@ export class BathymetryService {
    */
   private async fetchFromOpenSeaMap(
     latitude: number,
-    longitude: number
+    longitude: number,
   ): Promise<DepthResult | null> {
     try {
       // Note: OpenSeaMap depth API may have limited coverage
@@ -326,23 +432,52 @@ export class BathymetryService {
       if (response.data && response.data.depth !== undefined) {
         const depthMeters = parseFloat(response.data.depth);
 
+        // Finite-gate: non-numeric or negative community values are not
+        // usable soundings — fall through to the typed no-data outcome.
+        if (!Number.isFinite(depthMeters) || depthMeters < 0) {
+          return null;
+        }
+
         return {
+          available: true,
           latitude,
           longitude,
           depth: depthMeters,
           depthFeet: depthMeters * 3.28084,
-          source: 'OpenSeaMap',
-          confidence: 'medium', // Community-sourced data has medium confidence
+          source: "OpenSeaMap",
+          confidence: "medium", // Community-sourced data has medium confidence
           timestamp: new Date(),
-          chartDatum: 'LAT', // Lowest Astronomical Tide (typical for nautical charts)
+          chartDatum: "LAT", // Lowest Astronomical Tide (typical for nautical charts)
         };
       }
 
       return null;
     } catch (error) {
-      this.logger.error({ error, latitude, longitude }, 'OpenSeaMap API error');
+      this.logger.error({ error, latitude, longitude }, "OpenSeaMap API error");
       throw error;
     }
+  }
+
+  /**
+   * Build a typed no-data outcome.
+   * SAFETY: this is the ONLY sanctioned representation of "no verified depth".
+   */
+  private buildNoData(
+    latitude: number,
+    longitude: number,
+    reason: DepthNoDataReason,
+    source: string,
+  ): DepthNoData {
+    return {
+      available: false,
+      latitude,
+      longitude,
+      reason,
+      source,
+      confidence: "unknown",
+      timestamp: new Date(),
+      chartDatum: "unknown",
+    };
   }
 
   /**
@@ -386,8 +521,8 @@ export class BathymetryService {
    * Check if a confidence level meets the minimum threshold
    */
   private meetsConfidenceThreshold(
-    actual: 'high' | 'medium' | 'low' | 'unknown',
-    minimum: 'high' | 'medium' | 'low' | 'unknown'
+    actual: "high" | "medium" | "low" | "unknown",
+    minimum: "high" | "medium" | "low" | "unknown",
   ): boolean {
     const levels = { high: 3, medium: 2, low: 1, unknown: 0 };
     return levels[actual] >= levels[minimum];
@@ -398,7 +533,7 @@ export class BathymetryService {
    */
   private calculateDistance(
     p1: { latitude: number; longitude: number },
-    p2: { latitude: number; longitude: number }
+    p2: { latitude: number; longitude: number },
   ): number {
     const dLat = Math.abs(p2.latitude - p1.latitude);
     const dLon = Math.abs(p2.longitude - p1.longitude);
@@ -410,7 +545,7 @@ export class BathymetryService {
    */
   clearCache(): void {
     this.cache.clear();
-    this.logger.info('Bathymetry cache cleared');
+    this.logger.info("Bathymetry cache cleared");
   }
 
   /**
@@ -426,7 +561,8 @@ export class BathymetryService {
 
     return {
       size: this.cache.size,
-      oldestEntry: oldestTimestamp === Infinity ? null : new Date(oldestTimestamp),
+      oldestEntry:
+        oldestTimestamp === Infinity ? null : new Date(oldestTimestamp),
     };
   }
 }

@@ -623,6 +623,12 @@ export class SafetyAgent {
     const hazards = [];
     const recommendations = [];
 
+    // Depth-coverage bookkeeping: points with verified soundings vs points
+    // where no bathymetric data exists (no-data must warn, never fabricate a
+    // 0 ft grounding critical).
+    let depthPointsVerified = 0;
+    let depthPointsUnverified = 0;
+
     // Kick off the global piracy / anti-shipping query in parallel with the
     // local checks below — it talks to the DB, so don't serialise it behind
     // depth lookups. Awaited before scoring.
@@ -676,23 +682,43 @@ export class SafetyAgent {
           point.longitude,
         );
 
-        if (isNaN(depthResult.depth) || depthResult.confidence === "unknown") {
+        // Explicit `=== false` (not `!`): truthiness checks do not narrow
+        // discriminated unions under the orchestrator's non-strict tsconfig.
+        if (depthResult.available === false) {
+          // SAFETY: no verified sounding at this point. Warn — do NOT run the
+          // grounding math on fabricated data. A land-adjacent ETOPO pixel or
+          // a coverage gap is "depth unverified", never a 0 ft depth.
+          const label = `${point.latitude.toFixed(4)}, ${point.longitude.toFixed(4)}`;
           this.logger.warn(
-            { location: point, source: depthResult.source, requestId },
-            "SAFETY WARNING: Unable to obtain reliable depth data",
+            {
+              location: point,
+              source: depthResult.source,
+              reason: depthResult.reason,
+              requestId,
+            },
+            "SAFETY WARNING: No verified depth data at point — flagging depth_unverified",
           );
           warnings.push({
             id: uuidv4(),
-            type: "data_unavailable",
+            type: "depth_unverified",
             location: point,
-            description:
-              "Unable to obtain reliable depth data for this area. Exercise extreme caution.",
+            description: `Depth unverified at ${label} — verify on official charts before departure.`,
             severity: "warning",
             issued: new Date().toISOString(),
             source: "BathymetryService",
           });
+          depthPointsUnverified++;
+          this.auditLogger.logDataSource(
+            requestId,
+            "bathymetry",
+            `${depthResult.source} (${depthResult.reason})`,
+            "unknown",
+            point,
+          );
+          return;
         }
 
+        depthPointsVerified++;
         const chartedDepthFeet = depthResult.depthFeet;
         const tidalResult = await this.getLowestTidalAdjustment(
           point.latitude,
@@ -779,6 +805,7 @@ export class SafetyAgent {
           issued: new Date().toISOString(),
           source: "BathymetryService",
         });
+        depthPointsUnverified++;
         this.auditLogger.logDataSource(
           requestId,
           "bathymetry",
@@ -936,6 +963,26 @@ export class SafetyAgent {
       safetyScore = "Poor";
     }
 
+    // Depth-coverage transparency note: how much of the route actually has
+    // verified soundings behind its grounding assessment.
+    const depthPointsSampled = depthPointsVerified + depthPointsUnverified;
+    const depthCoverage = vessel_draft
+      ? {
+          pointsSampled: depthPointsSampled,
+          pointsVerified: depthPointsVerified,
+          pointsUnverified: depthPointsUnverified,
+          note:
+            depthPointsUnverified > 0
+              ? `Bathymetric coverage incomplete: ${depthPointsUnverified} of ${depthPointsSampled} sampled point(s) have no verified sounding — verify depths on official charts before departure.`
+              : `All ${depthPointsSampled} sampled points had verified bathymetric soundings.`,
+        }
+      : {
+          pointsSampled: 0,
+          pointsVerified: 0,
+          pointsUnverified: 0,
+          note: "Depth checks skipped — no vessel draft provided.",
+        };
+
     const safetyAnalysis = {
       requestId,
       routeAnalyzed: true,
@@ -944,6 +991,7 @@ export class SafetyAgent {
       warnings,
       hazards,
       recommendations,
+      depthCoverage,
       crewExperienceConsidered: !!crew_experience,
       emergencyProcedures: this.buildAdaptiveEmergencyProcedures(
         hazards,
@@ -1244,7 +1292,10 @@ export class SafetyAgent {
       },
     };
 
-    this.logger.info({ lat, lon, country: "US" }, "Emergency contacts retrieved");
+    this.logger.info(
+      { lat, lon, country: "US" },
+      "Emergency contacts retrieved",
+    );
     return {
       content: [{ type: "text", text: JSON.stringify(contacts, null, 2) }],
     };
@@ -1447,8 +1498,12 @@ export class SafetyAgent {
 
     // Worst-case aggregation (Math.max) across every forecast sample.
     const windKts = forecast.windData ?? [];
-    const gustKts = windKts.map((w) => w.gusts).filter((v) => Number.isFinite(v));
-    const speedKts = windKts.map((w) => w.speed).filter((v) => Number.isFinite(v));
+    const gustKts = windKts
+      .map((w) => w.gusts)
+      .filter((v) => Number.isFinite(v));
+    const speedKts = windKts
+      .map((w) => w.speed)
+      .filter((v) => Number.isFinite(v));
     const maxWindKt = speedKts.length ? Math.max(...speedKts) : null;
     const maxGustKt = gustKts.length ? Math.max(...gustKts) : null;
 
@@ -1456,7 +1511,9 @@ export class SafetyAgent {
     const waveMeters = (forecast.waveHeight ?? [])
       .map((w) => w.height)
       .filter((v) => Number.isFinite(v));
-    const maxWaveFt = waveMeters.length ? Math.max(...waveMeters) * 3.28084 : null;
+    const maxWaveFt = waveMeters.length
+      ? Math.max(...waveMeters) * 3.28084
+      : null;
 
     // Visibility in nm — worst-case (minimum).
     const visNm = (forecast.visibility ?? [])
@@ -1603,7 +1660,9 @@ export class SafetyAgent {
     const hasTidalUncertainty = warnings.some(
       (w) => w.type === "tidal_data_quality",
     );
-    const hasDataGap = warnings.some((w) => w.type === "data_unavailable");
+    const hasDataGap = warnings.some(
+      (w) => w.type === "data_unavailable" || w.type === "depth_unverified",
+    );
 
     // Route length heuristics
     let routeDistanceNm = 0;

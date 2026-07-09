@@ -77,8 +77,9 @@ export class OpenMeteoTidalService {
     forecastDays = 7,
   ): Promise<ModelledTideForecast> {
     const cacheKey = `openmeteo:tide:${latitude.toFixed(3)}:${longitude.toFixed(3)}:${forecastDays}`;
+    // Empty cached forecasts (pre-guard entries) are treated as a miss.
     const cached = await this.cache.get<ModelledTideForecast>(cacheKey);
-    if (cached) {
+    if (cached && (cached.predictions?.length ?? 0) > 0) {
       return {
         ...cached,
         fetchedAt: new Date(cached.fetchedAt),
@@ -122,7 +123,17 @@ export class OpenMeteoTidalService {
         "For shoal-water passages or harbour entry, cross-check a local tide table.",
     };
 
-    await this.cache.set(cacheKey, forecast, TIDAL_CACHE_TTL_S);
+    // Never cache a forecast with zero resolvable highs/lows — an empty entry
+    // would keep reporting "modelled tide unavailable" for the full TTL even
+    // after the upstream series recovers.
+    if (predictions.length > 0) {
+      await this.cache.set(cacheKey, forecast, TIDAL_CACHE_TTL_S);
+    } else {
+      this.logger.warn(
+        { latitude, longitude },
+        "Modelled tide forecast has no highs/lows — not caching empty result",
+      );
+    }
     return forecast;
   }
 

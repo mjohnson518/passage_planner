@@ -269,6 +269,33 @@ export class TidalAgent extends BaseAgent {
                 (24 * 60 * 60 * 1000),
             ),
           );
+          // SAFETY CRITICAL: modelled tides must pass the SAME 24h freshness
+          // gate as station tides. OpenMeteoTidalService replays its cache
+          // with the ORIGINAL fetchedAt, so without this assertion a stale
+          // cached forecast would bypass the staleness check that station
+          // data goes through below.
+          try {
+            assertTidalFresh(modelled.fetchedAt);
+          } catch (staleError) {
+            this.logger.error(
+              {
+                err: staleError,
+                latitude,
+                longitude,
+                fetchedAt: modelled.fetchedAt,
+              },
+              "Refusing to return stale modelled tidal predictions",
+            );
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Unable to retrieve tidal predictions: ${(staleError as Error).message}`,
+                },
+              ],
+              isError: true,
+            };
+          }
           const modelledWarnings: string[] = [];
           if (modelled.predictions.length === 0) {
             // No detectable highs/lows in the modelled series — do NOT present
@@ -369,8 +396,14 @@ export class TidalAgent extends BaseAgent {
       // Fetch real tidal-current predictions so the orchestrator's ETA
       // current-adjustment (SimpleOrchestrator.adjustRouteForCurrents reads
       // data.currents) runs on actual NOAA data rather than always falling
-      // back to "no current data". getCurrentPredictions degrades to [] for
-      // stations without current products — that's honest "unavailable".
+      // back to "no current data".
+      //
+      // NOAA current-prediction stations are a DISJOINT ID namespace from
+      // tide stations — querying currents_predictions with a tide station ID
+      // gets "Wrong Station ID". So resolve the nearest CURRENT station by
+      // coordinates (request coords, falling back to the resolved tide
+      // station's position). Degrades to [] when no current station is within
+      // range — that's honest "unavailable".
       const durationHours = Math.max(
         1,
         Math.ceil(
@@ -378,11 +411,33 @@ export class TidalAgent extends BaseAgent {
             (1000 * 60 * 60),
         ),
       );
-      const currents = await this.tidalService.getCurrentPredictions(
-        resolvedStationId,
-        new Date(startDate),
-        durationHours,
-      );
+      const currentsLat = latitude ?? predictions.station?.lat;
+      const currentsLon = longitude ?? predictions.station?.lon;
+      let currents: Awaited<
+        ReturnType<NOAATidalService["getCurrentPredictionsNear"]>
+      > = [];
+      if (currentsLat != null && currentsLon != null) {
+        try {
+          currents = await this.tidalService.getCurrentPredictionsNear(
+            currentsLat,
+            currentsLon,
+            new Date(startDate),
+            durationHours,
+          );
+        } catch (currentsError) {
+          // Currents are advisory — a lookup failure must not discard the
+          // tide predictions, but it is logged, never silently swallowed.
+          this.logger.warn(
+            { err: currentsError, currentsLat, currentsLon },
+            "Current predictions lookup failed; returning tides without currents",
+          );
+        }
+      } else {
+        this.logger.info(
+          { stationId: resolvedStationId },
+          "No coordinates available to resolve a current station; returning tides without currents",
+        );
+      }
 
       return {
         content: [

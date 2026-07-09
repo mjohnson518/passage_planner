@@ -62,6 +62,15 @@ import {
   type VesselPolarMap,
 } from "@passage-planner/shared";
 import { emailService } from "./services/EmailService";
+import {
+  MS_PER_HOUR,
+  TIDE_PREDICTION_HORIZON_MS,
+  computeForecastDays,
+  tideWindowFor,
+  dedupeWarnings,
+  selectForecastPeriod,
+  validateDepartureSemantics,
+} from "./services/planning-helpers";
 import * as crypto from "crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { v4 as uuidv4 } from "uuid";
@@ -332,6 +341,55 @@ export class SimpleOrchestrator {
       // Prepare all agent calls with timeout protection
       const agentTimeout = 30000; // 30 second timeout
 
+      // P0.1 — anchor every time-sensitive fetch to the REQUESTED departure,
+      // not wall-clock "now". departure.time is schema-validated ISO;
+      // absent means departing now. The pre-estimate is deliberately crude
+      // (great-circle / cruise speed) — it only needs to size forecast and
+      // tide windows, not replace the route agent's ETA.
+      const parsedDepartureMs = request.departure.time
+        ? new Date(request.departure.time).getTime()
+        : Date.now();
+      // Schema guarantees ISO on HTTP paths; guard internal callers anyway —
+      // an NaN here would throw inside toISOString and 500 the whole plan.
+      const departureMs = Number.isFinite(parsedDepartureMs)
+        ? parsedDepartureMs
+        : Date.now();
+      if (!Number.isFinite(parsedDepartureMs)) {
+        logger.warn(
+          { planningId, departureTime: request.departure.time },
+          "Unparseable departure.time — planning from now",
+        );
+      }
+      const hoursUntilDeparture = Math.max(
+        0,
+        (departureMs - Date.now()) / MS_PER_HOUR,
+      );
+      const preEstimateHours =
+        this.calculateSimpleDistance(
+          request.departure.latitude,
+          request.departure.longitude,
+          request.destination.latitude,
+          request.destination.longitude,
+        ) / (request.vessel?.cruiseSpeed || 5);
+      const forecastDays = computeForecastDays(
+        hoursUntilDeparture,
+        preEstimateHours,
+      );
+      const departureTideWindow = tideWindowFor(departureMs);
+      const arrivalMs = departureMs + preEstimateHours * MS_PER_HOUR;
+      const arrivalTideWindow = tideWindowFor(arrivalMs);
+      // NOAA publishes tide predictions reliably ~2 weeks out. Fetching
+      // beyond that silently returns the wrong week's cycle — worse than no
+      // data. Skip the arrival fetch and warn the mariner instead.
+      const arrivalTidesBeyondHorizon =
+        new Date(arrivalTideWindow.startDate).getTime() >
+        Date.now() + TIDE_PREDICTION_HORIZON_MS;
+      const tideHorizonWarnings: string[] = arrivalTidesBeyondHorizon
+        ? [
+            "Arrival tide predictions unavailable this far ahead — recheck underway",
+          ]
+        : [];
+
       const routePromise = Promise.race([
         this.agents["route"].callTool("calculate_route", {
           startLat: request.departure.latitude,
@@ -339,6 +397,9 @@ export class SimpleOrchestrator {
           endLat: request.destination.latitude,
           endLon: request.destination.longitude,
           speed: request.vessel?.cruiseSpeed || 5,
+          // Chain waypoint ETAs from the requested departure; the route
+          // agent buckets its cache by departure hour.
+          departureTime: request.departure.time,
         }),
         new Promise((_, reject) =>
           setTimeout(
@@ -366,7 +427,7 @@ export class SimpleOrchestrator {
         this.agents["weather"].callTool("get_marine_weather", {
           latitude: request.departure.latitude,
           longitude: request.departure.longitude,
-          days: 3,
+          days: forecastDays,
         }),
         new Promise((_, reject) =>
           setTimeout(
@@ -383,7 +444,7 @@ export class SimpleOrchestrator {
         this.agents["weather"].callTool("get_marine_weather", {
           latitude: request.destination.latitude,
           longitude: request.destination.longitude,
-          days: 3,
+          days: forecastDays,
         }),
         new Promise((_, reject) =>
           setTimeout(
@@ -400,8 +461,8 @@ export class SimpleOrchestrator {
         this.agents["tidal"].callTool("get_tides", {
           latitude: request.departure.latitude,
           longitude: request.departure.longitude,
-          startDate: request.departure.time || new Date().toISOString(),
-          endDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+          startDate: departureTideWindow.startDate,
+          endDate: departureTideWindow.endDate,
         }),
         new Promise((_, reject) =>
           setTimeout(
@@ -414,23 +475,28 @@ export class SimpleOrchestrator {
         return null;
       });
 
-      const tidalArrivalPromise = Promise.race([
-        this.agents["tidal"].callTool("get_tides", {
-          latitude: request.destination.latitude,
-          longitude: request.destination.longitude,
-          startDate: request.departure.time || new Date().toISOString(),
-          endDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
-        }),
-        new Promise((_, reject) =>
-          setTimeout(
-            () => reject(new Error("Tidal fetch timeout")),
-            agentTimeout,
-          ),
-        ),
-      ]).catch((error) => {
-        logger.error({ error }, "Tidal arrival error");
-        return null;
-      });
+      // Arrival tides are windowed on the ESTIMATED ARRIVAL, not departure —
+      // skipped entirely (with a summary warning) when the arrival window is
+      // beyond NOAA's prediction horizon.
+      const tidalArrivalPromise = arrivalTidesBeyondHorizon
+        ? Promise.resolve(null)
+        : Promise.race([
+            this.agents["tidal"].callTool("get_tides", {
+              latitude: request.destination.latitude,
+              longitude: request.destination.longitude,
+              startDate: arrivalTideWindow.startDate,
+              endDate: arrivalTideWindow.endDate,
+            }),
+            new Promise((_, reject) =>
+              setTimeout(
+                () => reject(new Error("Tidal fetch timeout")),
+                agentTimeout,
+              ),
+            ),
+          ]).catch((error) => {
+            logger.error({ error }, "Tidal arrival error");
+            return null;
+          });
 
       // CRITICAL: Safety Agent checks - LIFE SAFETY INFRASTRUCTURE
       // These checks detect hazards, verify depths, and provide safety warnings
@@ -1191,8 +1257,12 @@ export class SimpleOrchestrator {
             new Date(request.departure.time || Date.now()).getTime() +
               bufferedDuration * 60 * 60 * 1000,
           ),
-          // Combine ALL warnings: reserve checks first (most critical), then weather/safety
-          warnings: [
+          // Combine ALL warnings: reserve checks first (most critical), then
+          // weather/safety. Exact duplicates are removed (first occurrence
+          // wins) — several sources repeat identical strings, and a warning
+          // shown 7× buries the 16 other unique warnings around it.
+          // Non-identical warnings are NEVER merged.
+          warnings: dedupeWarnings([
             ...reserveWarnings, // fuel/water reserve violations (CRITICAL)
             ...(coverageDisclaimer
               ? [`⚠️ COVERAGE LIMITED: ${coverageDisclaimer.message}`]
@@ -1201,11 +1271,12 @@ export class SimpleOrchestrator {
             ...weatherWarnings,
             ...weatherAggregation.warnings,
             ...tidalWarnings,
+            ...tideHorizonWarnings,
             ...currentAdjustment.currentWarnings,
             ...buoyWarnings,
             ...(weatherRoute?.safetyWarnings || []),
             ...safetyWarnings,
-          ],
+          ]),
           recommendations: this.generateRecommendations(
             [weatherDeparture, weatherArrival],
             routeData,
@@ -1393,11 +1464,24 @@ export class SimpleOrchestrator {
       }
 
       // Broadcast completion — scoped to the requesting user's sockets only.
+      // Send the MAPPED analyze shape (what the results renderer consumes),
+      // never the raw internal plan: the raw shape crashes the frontend
+      // renderer. If mapping fails, send planningId alone rather than the
+      // raw plan — the client can refetch; a crash loses everything.
+      let broadcastPlan: any = null;
+      try {
+        broadcastPlan = this.mapPlanToAnalyzeResponse(passagePlan);
+      } catch (mapError) {
+        logger.error(
+          { mapError, planningId },
+          "Plan mapping for planning_completed broadcast failed — sending planningId only",
+        );
+      }
       this.broadcastUpdate(
         {
           type: "planning_completed",
           planningId,
-          plan: passagePlan,
+          ...(broadcastPlan ? { plan: broadcastPlan } : {}),
         },
         request?.userId,
       );
@@ -2022,9 +2106,7 @@ export class SimpleOrchestrator {
   private unwrapAgentData(response: any): any {
     if (!response) return response;
     if (response.content && Array.isArray(response.content)) {
-      const dataContent = response.content.find(
-        (c: any) => c.type === "data",
-      );
+      const dataContent = response.content.find((c: any) => c.type === "data");
       if (dataContent?.data !== undefined) return dataContent.data;
     }
     return response;
@@ -2390,7 +2472,8 @@ export class SimpleOrchestrator {
       (Array.isArray(t.predictions)
         ? t.predictions.length > 0
         : !!t.station || !!t.currentHeight);
-    const tidalAvailable = hasTidalData(tidalDepData) || hasTidalData(tidalArrData);
+    const tidalAvailable =
+      hasTidalData(tidalDepData) || hasTidalData(tidalArrData);
 
     const M_TO_FT = 3.28084;
     // Worst-case across departure + arrival per safety doctrine.
@@ -2436,7 +2519,16 @@ export class SimpleOrchestrator {
         maxWaveFt: numOr(vesselReq.maxWaveFt ?? vesselReq.max_wave_ft, NaN),
       },
       crew: {
-        size: numOr(crewReq.crewSize ?? crewReq.crew_size, NaN),
+        // Mirror the crew-size resolution used elsewhere (see planPassage's
+        // `request.crew?.size || request.vessel?.crewSize || 2`) so the risk
+        // score never reports "Crew of NaN". Default to 2, not NaN.
+        size: numOr(
+          (request as any)?.crew?.size ??
+            crewReq.crewSize ??
+            crewReq.crew_size ??
+            (request as any)?.crewSize,
+          2,
+        ),
         experience: (crewReq.crewExperience ?? "intermediate") as
           | "novice"
           | "intermediate"
@@ -2462,8 +2554,7 @@ export class SimpleOrchestrator {
         available: weatherAvailable,
       },
       depth: {
-        minClearanceFt:
-          numOr(tidalDepData?.clearanceFt, NaN) || undefined,
+        minClearanceFt: numOr(tidalDepData?.clearanceFt, NaN) || undefined,
         available: tidalAvailable,
       },
       hazards: {
@@ -2732,7 +2823,10 @@ export class SimpleOrchestrator {
       latitude: z.number().min(-90).max(90),
       longitude: z.number().min(-180).max(180),
       name: z.string().max(200).optional(),
-      time: z.string().max(100).optional(),
+      // ISO-8601 only — arbitrary strings used to reach `new Date()` deep in
+      // the plan and 500 the request. `offset: true` accepts both Z and
+      // ±hh:mm forms. Optional for back-compat: absent means "now".
+      time: z.string().datetime({ offset: true }).optional(),
     }),
     destination: z.object({
       latitude: z.number().min(-90).max(90),
@@ -2774,6 +2868,17 @@ export class SimpleOrchestrator {
         .map((i) => `${i.path.join(".")}: ${i.message}`)
         .join("; ");
       return { success: false, error: `Invalid request: ${issues}` };
+    }
+    // Cross-field checks the shape schema cannot express: stale departure
+    // times and degenerate 0 nm same-point routes both reach mariners as
+    // confidently-wrong plans if allowed through. Cast: this tsconfig is
+    // strict:false, so Zod infers every parsed field as optional even though
+    // the schema requires lat/lon — runtime presence is guaranteed.
+    const semanticError = validateDepartureSemantics(
+      result.data as Parameters<typeof validateDepartureSemantics>[0],
+    );
+    if (semanticError) {
+      return { success: false, error: semanticError };
     }
     return { success: true, data: result.data };
   }
@@ -2877,12 +2982,8 @@ export class SimpleOrchestrator {
           // Enforce key scope: a read-only key may not perform mutations.
           // Reject POST/PUT/PATCH/DELETE unless the key carries the 'write'
           // scope. Read-only methods (GET/HEAD/OPTIONS) are always allowed.
-          const scopes: string[] = Array.isArray(row.scopes)
-            ? row.scopes
-            : [];
-          const isMutation = !["GET", "HEAD", "OPTIONS"].includes(
-            req.method,
-          );
+          const scopes: string[] = Array.isArray(row.scopes) ? row.scopes : [];
+          const isMutation = !["GET", "HEAD", "OPTIONS"].includes(req.method);
           if (isMutation && !scopes.includes("write")) {
             res.status(403).json({
               success: false,
@@ -2947,8 +3048,7 @@ export class SimpleOrchestrator {
       return null;
     }
 
-    const jwtSecret =
-      process.env.SUPABASE_JWT_SECRET || process.env.JWT_SECRET;
+    const jwtSecret = process.env.SUPABASE_JWT_SECRET || process.env.JWT_SECRET;
 
     if (!jwtSecret) {
       if (isProduction) {
@@ -3084,8 +3184,16 @@ export class SimpleOrchestrator {
       safetyScore = "Good";
     }
 
-    // Extract weather data in the flat format frontend expects
-    const extractWeatherLocation = (weatherData: any, locationName: string) => {
+    // Extract weather data in the flat format frontend expects. `targetTime`
+    // is the moment this location's forecast should describe (requested
+    // departure / estimated arrival) — the period covering or nearest that
+    // time is selected instead of blindly taking periods[0], which described
+    // "right now" regardless of when the passage actually starts.
+    const extractWeatherLocation = (
+      weatherData: any,
+      locationName: string,
+      targetTime?: string | number | Date,
+    ) => {
       if (!weatherData) {
         return {
           forecast: "Unavailable",
@@ -3112,7 +3220,17 @@ export class SimpleOrchestrator {
       }
 
       const periods = data.periods || (Array.isArray(data) ? data : [data]);
-      const first = periods[0] || {};
+      const { period: selected, aligned } = selectForecastPeriod(
+        periods,
+        targetTime,
+      );
+      const first = selected || {};
+      const warnings: string[] = [...(first.warnings || [])];
+      if (!aligned) {
+        // periods[0] fallback — the forecast shown may not match the
+        // departure/arrival time. Never silent: mariners must know.
+        warnings.push("Forecast period alignment unavailable");
+      }
 
       return {
         forecast:
@@ -3129,7 +3247,7 @@ export class SimpleOrchestrator {
           0,
         temperature: first.temperature || first.temp || 0,
         conditions: first.shortForecast || first.conditions || "N/A",
-        warnings: first.warnings || [],
+        warnings,
         source: data.source || "NOAA",
         timestamp: data.timestamp || new Date().toISOString(),
         issuedAt: data.issuedAt
@@ -3139,13 +3257,22 @@ export class SimpleOrchestrator {
       };
     };
 
+    // plan.timestamp (plan-generation time ≈ "now" at planning) stands in
+    // when the request carried no explicit departure time.
+    const departureTargetTime =
+      plan.request?.departure?.time || plan.timestamp || Date.now();
+    const arrivalTargetTime =
+      plan.summary?.estimatedArrival || departureTargetTime;
+
     const depWeather = extractWeatherLocation(
       plan.weather?.departure,
       plan.request?.departure?.name || "departure",
+      departureTargetTime,
     );
     const destWeather = extractWeatherLocation(
       plan.weather?.arrival,
       plan.request?.destination?.name || "destination",
+      arrivalTargetTime,
     );
     const maxWindSpeed = Math.max(depWeather.windSpeed, destWeather.windSpeed);
 
@@ -3213,11 +3340,23 @@ export class SimpleOrchestrator {
         return { found: false, message: "No port information available" };
       }
       const p = portData.nearest;
+      // p.distance may arrive as a number OR a preformatted string ("12.3 nm")
+      // from PortAgent — coerce defensively so this never throws (a .toFixed on
+      // a string 500s the whole /analyze response the planner UI depends on).
+      const distNum =
+        typeof p.distance === "number"
+          ? p.distance
+          : parseFloat(String(p.distance ?? ""));
+      const distanceLabel = Number.isFinite(distNum)
+        ? `${distNum.toFixed(1)} nm`
+        : p.distance
+          ? String(p.distance)
+          : "Nearby";
       return {
         found: true,
         name: p.name,
         type: p.type || p.portType,
-        distance: p.distance ? `${p.distance.toFixed(1)} nm` : "Nearby",
+        distance: distanceLabel,
         facilities: p.facilities || {},
         navigation: p.navigation || {},
         contact: p.contact || {},
@@ -5451,7 +5590,10 @@ export class SimpleOrchestrator {
         );
         res.json({ sessionUrl: session.url });
       } catch (error) {
-        logger.error({ error, userId, pack }, "Top-up checkout creation failed");
+        logger.error(
+          { error, userId, pack },
+          "Top-up checkout creation failed",
+        );
         res.status(500).json({ error: "Failed to start top-up checkout" });
       }
     });
