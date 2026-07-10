@@ -48,6 +48,9 @@ jest.mock("../../planner/_components/PortInfoCard", () => ({
 jest.mock("../../planner/_components/PassageSummaryCard", () => ({
   PassageSummaryCard: () => <div data-testid="stub-passage-summary" />,
 }));
+jest.mock("../../planner/_components/WaypointTable", () => ({
+  WaypointTable: () => <div data-testid="stub-waypoint-table" />,
+}));
 // Capture the suppressActions prop — the real card gates save/float-plan/
 // share/export on it.
 jest.mock("../../planner/_components/RouteVisualizationCard", () => ({
@@ -117,6 +120,10 @@ describe("PlannerResults — ROUTE_INFEASIBLE suppression", () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByTestId("stub-risk-score")).not.toBeInTheDocument();
 
+    // Waypoint table suppressed — a leg table for a route that crosses land
+    // reads as usable data.
+    expect(screen.queryByTestId("stub-waypoint-table")).not.toBeInTheDocument();
+
     // Banner (real component) and map (stub) stay visible.
     expect(
       screen.getByTestId("planner-route-infeasible-banner"),
@@ -132,6 +139,7 @@ describe("PlannerResults — ROUTE_INFEASIBLE suppression", () => {
 
     expect(screen.getByTestId("stub-safety-decision")).toBeInTheDocument();
     expect(screen.getByTestId("stub-risk-score")).toBeInTheDocument();
+    expect(screen.getByTestId("stub-waypoint-table")).toBeInTheDocument();
     expect(
       screen.queryByTestId("planner-route-infeasible-banner"),
     ).not.toBeInTheDocument();
@@ -139,5 +147,58 @@ describe("PlannerResults — ROUTE_INFEASIBLE suppression", () => {
       "data-suppress-actions",
       "false",
     );
+  });
+});
+
+describe("PlannerResults — auto-reroute adjustment note", () => {
+  const routeAdjustment = {
+    addedWaypoints: 3,
+    addedNm: 21.4,
+    usedGateways: ["Cape Cod Canal"],
+    snapped: true,
+    note: "",
+  };
+
+  it("renders the informational note when routeAdjustment is present", () => {
+    renderResults(planWith({ status: "OK", routeAdjustment }));
+
+    const note = screen.getByTestId("route-adjustment-note");
+    expect(note).toHaveTextContent(
+      /3 waypoints added \(\+21\.4 nm vs direct\)/i,
+    );
+    expect(note).toHaveTextContent(/transits the Cape Cod Canal/i);
+    expect(note).toHaveTextContent(/verify final harbor approach/i);
+    // Informational tier — must not be an alert.
+    expect(note).toHaveAttribute("role", "status");
+  });
+
+  it("renders no note when routeAdjustment is null", () => {
+    renderResults(planWith({ status: "OK", routeAdjustment: null }));
+    expect(
+      screen.queryByTestId("route-adjustment-note"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders no note when routeAdjustment is absent", () => {
+    renderResults(planWith({ status: "OK" }));
+    expect(
+      screen.queryByTestId("route-adjustment-note"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("suppresses the note when the plan is ROUTE_INFEASIBLE", () => {
+    renderResults(
+      planWith({
+        status: "ROUTE_INFEASIBLE",
+        routeFailure: { reason: "Routing failed." },
+        routeAdjustment,
+      }),
+    );
+    expect(
+      screen.queryByTestId("route-adjustment-note"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByTestId("planner-route-infeasible-banner"),
+    ).toBeInTheDocument();
   });
 });

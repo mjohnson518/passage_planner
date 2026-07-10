@@ -393,11 +393,34 @@ export function usePlannerState() {
     }));
   };
 
-  const updateWaypoint = (id: string, name: string) => {
+  /**
+   * Merge a partial update into one waypoint. The editor sends `{ name }`
+   * (with coordinates explicitly cleared) while the user types, and
+   * `{ name, latitude, longitude }` when a dropdown location is picked —
+   * so a row's coordinates can never silently point at a previously
+   * selected place after the label was edited.
+   */
+  const updateWaypoint = (id: string, patch: Partial<Omit<Waypoint, "id">>) => {
     setFormData((prev) => ({
       ...prev,
-      waypoints: prev.waypoints.map((w) => (w.id === id ? { ...w, name } : w)),
+      waypoints: prev.waypoints.map((w) =>
+        w.id === id ? { ...w, ...patch } : w,
+      ),
     }));
+  };
+
+  /** Move a waypoint one position up or down; no-op at the boundaries. */
+  const moveWaypoint = (id: string, direction: "up" | "down") => {
+    setFormData((prev) => {
+      const idx = prev.waypoints.findIndex((w) => w.id === id);
+      const target = direction === "up" ? idx - 1 : idx + 1;
+      if (idx === -1 || target < 0 || target >= prev.waypoints.length) {
+        return prev;
+      }
+      const waypoints = [...prev.waypoints];
+      [waypoints[idx], waypoints[target]] = [waypoints[target], waypoints[idx]];
+      return { ...prev, waypoints };
+    });
   };
 
   const handleSubmit = async () => {
@@ -416,6 +439,42 @@ export function usePlannerState() {
     if (formData.destinationCoords.latitude === 0 && formData.destination) {
       toast.error(
         "Could not determine coordinates for destination port. Please select from the dropdown.",
+      );
+      return;
+    }
+
+    // A waypoint row without coordinates is INVALID — block the submit and
+    // name the row rather than silently dropping it (silently dropping user
+    // waypoints is the exact defect this editor replaced). Legacy persisted
+    // rows (name-only, pre-coordinate schema) land here too.
+    const missingIdx = formData.waypoints.findIndex(
+      (w) => !Number.isFinite(w.latitude) || !Number.isFinite(w.longitude),
+    );
+    if (missingIdx !== -1) {
+      const label = formData.waypoints[missingIdx].name?.trim();
+      toast.error(
+        `Waypoint ${missingIdx + 1}${label ? ` ("${label}")` : ""} has no location — pick from the dropdown or remove it.`,
+      );
+      return;
+    }
+    // Ordered, coordinate-bearing waypoints for the wire (validated above).
+    const requestWaypoints = formData.waypoints.map((w) => ({
+      latitude: w.latitude as number,
+      longitude: w.longitude as number,
+      ...(w.name.trim() ? { name: w.name.trim() } : {}),
+    }));
+
+    // Loop routes (departure == destination) are legal ONLY with at least
+    // one waypoint — matches the backend contract; a zero-length
+    // out-and-back is meaningless.
+    const isLoop =
+      formData.departureCoords.latitude ===
+        formData.destinationCoords.latitude &&
+      formData.departureCoords.longitude ===
+        formData.destinationCoords.longitude;
+    if (isLoop && requestWaypoints.length === 0) {
+      toast.error(
+        "Departure and destination are the same place — add at least one waypoint to plan a loop route.",
       );
       return;
     }
@@ -480,6 +539,11 @@ export function usePlannerState() {
           crewCheckEnabled && selectedCrewIds.size > 0
             ? Array.from(selectedCrewIds)
             : undefined,
+        // Ordered user waypoints (validated above — every one has
+        // coordinates). Routing is sent explicitly so the intent is on the
+        // wire even if the server default ever changes.
+        waypoints: requestWaypoints.length > 0 ? requestWaypoints : undefined,
+        routing: "auto-avoid",
       };
 
       // R3 — if multi-window comparison is enabled with at least one
@@ -622,6 +686,7 @@ export function usePlannerState() {
     addWaypoint,
     removeWaypoint,
     updateWaypoint,
+    moveWaypoint,
     // submit + compare selection
     handleSubmit,
     selectCompareCandidate,

@@ -1,8 +1,17 @@
+/**
+ * A user-authored intermediate waypoint in the planner form.
+ *
+ * `latitude`/`longitude` are set when the user picks a location from the
+ * PortSelector dropdown (local fast-path or geocoder). A waypoint without
+ * coordinates is an incomplete row — submit validation BLOCKS on it rather
+ * than silently dropping it (silently dropping user waypoints was the exact
+ * defect the waypoint editor replaced).
+ */
 export interface Waypoint {
   id: string;
   name: string;
-  lat?: number;
-  lng?: number;
+  latitude?: number;
+  longitude?: number;
 }
 
 export interface PlannerFormData {

@@ -1,9 +1,11 @@
 "use client";
 
+import { useState } from "react";
 import { DepartureComparisonCards } from "../../components/planner/DepartureComparisonCards";
 import { RiskScoreCard } from "../../components/planner/RiskScoreCard";
 import { ModelAgreementCard } from "../../components/planner/ModelAgreementCard";
 import { PlannerSafetyBanners } from "./PlannerSafetyBanners";
+import { RouteAdjustmentNote } from "./RouteAdjustmentNote";
 import { SafetyDecisionCard } from "./SafetyDecisionCard";
 import { RouteSummaryCard } from "./RouteSummaryCard";
 import { WeatherResultsCard } from "./WeatherResultsCard";
@@ -12,6 +14,7 @@ import { NavigationWarningsCard } from "./NavigationWarningsCard";
 import { SafetyAnalysisCard } from "./SafetyAnalysisCard";
 import { PortInfoCard } from "./PortInfoCard";
 import { RouteVisualizationCard } from "./RouteVisualizationCard";
+import { WaypointTable } from "./WaypointTable";
 import { PassageSummaryCard } from "./PassageSummaryCard";
 import type { PlannerFormData } from "./planner-form-types";
 import type {
@@ -45,6 +48,13 @@ export function PlannerResults({
   // RiskScoreCard) and disable save/export/float-plan actions. The banner,
   // warnings, and route map stay visible so the mariner can see WHY.
   const routeInfeasible = passagePlan.status === "ROUTE_INFEASIBLE";
+
+  // Waypoint-table row click → pan/open on the route map. The nonce lets a
+  // repeat click on the same row re-trigger the pan.
+  const [focusedWaypoint, setFocusedWaypoint] = useState<{
+    index: number;
+    nonce: number;
+  } | null>(null);
   return (
     <>
       {/* Persistent WebSocket connection status — always visible when a plan is displayed */}
@@ -62,6 +72,15 @@ export function PlannerResults({
       {/* Passage Plan Results - All 6 Data Sources */}
       <div className="space-y-6 mb-6">
         <PlannerSafetyBanners passagePlan={passagePlan} />
+
+        {/* Auto-reroute note — informational (blue), never warning-styled.
+            Shown below the safety banners and above the route card when the
+            router adjusted the route to stay in navigable water. Suppressed
+            when infeasible — "we adjusted your route" beside "unable to
+            compute a navigable route" would be incoherent. */}
+        {!routeInfeasible && passagePlan.routeAdjustment && (
+          <RouteAdjustmentNote adjustment={passagePlan.routeAdjustment} />
+        )}
 
         {/* Safety Decision - PROMINENT DISPLAY. Suppressed when the route is
             infeasible — a GO/CAUTION verdict beside "not navigable" would be
@@ -132,7 +151,21 @@ export function PlannerResults({
           savedPassageId={savedPassageId}
           onSaved={onSaved}
           suppressActions={routeInfeasible}
+          focusWaypoint={focusedWaypoint}
         />
+
+        {/* Per-waypoint table (position / ETA / leg / cumulative distance).
+            Suppressed when infeasible like the other detail cards — a leg
+            table for a route that crosses land reads as usable data. */}
+        {!routeInfeasible && (
+          <WaypointTable
+            waypoints={passagePlan.route?.waypoints ?? []}
+            selectedIndex={focusedWaypoint?.index ?? null}
+            onSelect={(index) =>
+              setFocusedWaypoint({ index, nonce: Date.now() })
+            }
+          />
+        )}
 
         {/* Summary and Recommendations */}
         <PassageSummaryCard passagePlan={passagePlan} />

@@ -42,6 +42,9 @@ interface RouteVisualizationCardProps {
    *  actions entirely. A plan that is not navigable must never be saved,
    *  exported to a chartplotter, or sent as a float plan. */
   suppressActions?: boolean;
+  /** Waypoint-table row click — pan the map to this waypoint and open its
+   *  popup. `nonce` lets repeat clicks on the same row re-trigger. */
+  focusWaypoint?: { index: number; nonce: number } | null;
 }
 
 export function RouteVisualizationCard({
@@ -54,6 +57,7 @@ export function RouteVisualizationCard({
   savedPassageId,
   onSaved,
   suppressActions = false,
+  focusWaypoint = null,
 }: RouteVisualizationCardProps) {
   return (
     <Card>
@@ -237,14 +241,15 @@ export function RouteVisualizationCard({
         </CardTitle>
       </CardHeader>
       <CardContent>
+        {/* No `center` prop: RouteMap fits the UNWRAPPED route bounds itself.
+            A naive departure/destination midpoint is wrong for routes that
+            cross the antimeridian (e.g. Fiji→Tahiti averages to the wrong
+            side of the world). */}
         <RouteMap
           waypoints={passagePlan.route.waypoints}
-          center={[
-            (departureCoords.latitude + destinationCoords.latitude) / 2,
-            (departureCoords.longitude + destinationCoords.longitude) / 2,
-          ]}
           zoom={6}
           height="400px"
+          focusWaypoint={focusWaypoint}
         />
       </CardContent>
     </Card>

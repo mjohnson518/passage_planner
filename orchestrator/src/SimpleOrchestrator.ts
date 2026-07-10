@@ -79,6 +79,17 @@ import {
   mapRouteFailureForResponse,
   rankCompareCandidates,
   MAX_ROUTE_FALLBACK_NM,
+  RequestWaypointsSchema,
+  RoutingModeSchema,
+  draftFeetToMeters,
+  buildRouteAdjustmentInfo,
+  buildRouteAdjustmentFailedWarning,
+  extractSamplingWaypoints,
+  mapRouteWaypointsForWire,
+  REPAIR_SIMPLIFY_TOLERANCE_NM,
+  isInlandEndpointError,
+  INLAND_ENDPOINT_ERROR_CODE,
+  INLAND_ENDPOINT_HTTP_MESSAGE,
   type CompareCandidate,
   type LandCheckResult,
   type RouteFailure,
@@ -386,13 +397,31 @@ export class SimpleOrchestrator {
         0,
         (departureMs - Date.now()) / MS_PER_HOUR,
       );
+      // Ordered request points: departure → user waypoints (in order) →
+      // destination. Drives the crude pre-estimate, the first-pass safety
+      // route, and the sampling fallback so a waypointed request is never
+      // sized/checked as if it were the direct 2-point leg.
+      const requestWaypoints: Array<{
+        latitude: number;
+        longitude: number;
+        name?: string;
+      }> = Array.isArray(request.waypoints) ? request.waypoints : [];
+      const orderedRequestPoints = [
+        request.departure,
+        ...requestWaypoints,
+        request.destination,
+      ];
+      let preEstimateNm = 0;
+      for (let i = 0; i < orderedRequestPoints.length - 1; i++) {
+        preEstimateNm += this.calculateSimpleDistance(
+          orderedRequestPoints[i].latitude,
+          orderedRequestPoints[i].longitude,
+          orderedRequestPoints[i + 1].latitude,
+          orderedRequestPoints[i + 1].longitude,
+        );
+      }
       const preEstimateHours =
-        this.calculateSimpleDistance(
-          request.departure.latitude,
-          request.departure.longitude,
-          request.destination.latitude,
-          request.destination.longitude,
-        ) / (request.vessel?.cruiseSpeed || 5);
+        preEstimateNm / (request.vessel?.cruiseSpeed || 5);
       const forecastDays = computeForecastDays(
         hoursUntilDeparture,
         preEstimateHours,
@@ -422,6 +451,19 @@ export class SimpleOrchestrator {
           // Chain waypoint ETAs from the requested departure; the route
           // agent buckets its cache by departure hour.
           departureTime: request.departure.time,
+          // Phase 2/3 — auto-avoid by default: the route agent's maritime
+          // A* router keeps every leg in navigable water (rounds headlands,
+          // threads canal gateways). 'direct' restores legacy behavior.
+          routing: request.routing === "direct" ? "direct" : "auto-avoid",
+          // Route agent wants METRES for gateway max-draft limits; the
+          // product-wide vessel.draft is FEET (see draftFeetToMeters).
+          draftM: draftFeetToMeters(request.vessel?.draft),
+          // Ordered intermediate waypoints ({lat, lon, name} shape).
+          waypoints: requestWaypoints.map((wp) => ({
+            lat: wp.latitude,
+            lon: wp.longitude,
+            ...(wp.name ? { name: wp.name } : {}),
+          })),
         }),
         new Promise((_, reject) =>
           setTimeout(
@@ -430,13 +472,21 @@ export class SimpleOrchestrator {
           ),
         ),
       ]).catch((error) => {
+        // Endpoint far inland (no navigable water within ~90 nm) is INPUT
+        // VALIDATION — rethrow tagged so the HTTP handlers answer 400
+        // instead of shipping a fallback plan or a ROUTE_INFEASIBLE one.
+        if (isInlandEndpointError(error)) {
+          logger.warn(
+            { planningId, error: error?.message },
+            "Route endpoint far inland — rejecting request as validation error",
+          );
+          const inland = new Error(INLAND_ENDPOINT_HTTP_MESSAGE);
+          (inland as any).code = INLAND_ENDPOINT_ERROR_CODE;
+          throw inland;
+        }
         logger.error({ error }, "Route agent error");
-        const distance = this.calculateSimpleDistance(
-          request.departure.latitude,
-          request.departure.longitude,
-          request.destination.latitude,
-          request.destination.longitude,
-        );
+        // Chained straight-line distance through any user waypoints.
+        const distance = preEstimateNm;
         // The straight-line fallback is only acceptable for short hops
         // (≤ MAX_ROUTE_FALLBACK_NM); it still goes through the land check.
         // Beyond that a silent great-circle guess is a navigation hazard —
@@ -451,7 +501,7 @@ export class SimpleOrchestrator {
           );
         }
         return {
-          waypoints: [request.departure, request.destination],
+          waypoints: orderedRequestPoints,
           totalDistance: distance,
           estimatedDuration: distance / (request.vessel?.cruiseSpeed || 5),
           ...(routeComputationFailed ? { routeComputationFailed: true } : {}),
@@ -534,17 +584,15 @@ export class SimpleOrchestrator {
           });
 
       // CRITICAL: Safety Agent checks - LIFE SAFETY INFRASTRUCTURE
-      // These checks detect hazards, verify depths, and provide safety warnings
-      const routeWaypoints = [
-        {
-          latitude: request.departure.latitude,
-          longitude: request.departure.longitude,
-        },
-        {
-          latitude: request.destination.latitude,
-          longitude: request.destination.longitude,
-        },
-      ];
+      // These checks detect hazards, verify depths, and provide safety warnings.
+      // First-pass list: the ordered REQUEST points (departure, user
+      // waypoints, destination). The two-pass safety check and the buoy/
+      // wind-field sampling below re-run with the route agent's FULL
+      // computed waypoint list once it resolves.
+      const routeWaypoints = orderedRequestPoints.map((p) => ({
+        latitude: p.latitude,
+        longitude: p.longitude,
+      }));
 
       const safetyRoutePromise = Promise.race([
         this.agents["safety"].callTool("check_route_safety", {
@@ -658,12 +706,25 @@ export class SimpleOrchestrator {
         return null;
       });
 
+      // Buoy-wave and wind-field sampling must follow the REAL computed
+      // track, not the straight request line — an auto-avoided route
+      // rounding a headland can run 50+ nm from the direct great circle,
+      // and sampling the wrong water is confidently-wrong safety data.
+      // Chained off routePromise (which resolves to a fallback object on
+      // route-agent failure, so this never blocks on an error path).
+      const samplingWaypointsPromise = routePromise.then(
+        (routeResult) => extractSamplingWaypoints(routeResult, routeWaypoints),
+        () => routeWaypoints,
+      );
+
       // Fetch real-time buoy wave data along route
       const buoyDataPromise = Promise.race([
-        this.agents["weather"].callTool("get_buoy_wave_data", {
-          waypoints: routeWaypoints,
-          radius_nm: 50,
-        }),
+        samplingWaypointsPromise.then((waypoints) =>
+          this.agents["weather"].callTool("get_buoy_wave_data", {
+            waypoints,
+            radius_nm: 50,
+          }),
+        ),
         new Promise((_, reject) =>
           setTimeout(
             () => reject(new Error("Buoy data fetch timeout")),
@@ -680,10 +741,12 @@ export class SimpleOrchestrator {
 
       // Gridded wind field for weather routing
       const windFieldPromise = Promise.race([
-        this.agents["weather"].callTool("get_route_wind_field", {
-          waypoints: routeWaypoints,
-          forecastHours: [0, 6, 12, 18, 24, 36, 48, 72, 96, 120],
-        }),
+        samplingWaypointsPromise.then((waypoints) =>
+          this.agents["weather"].callTool("get_route_wind_field", {
+            waypoints,
+            forecastHours: [0, 6, 12, 18, 24, 36, 48, 72, 96, 120],
+          }),
+        ),
         new Promise((_, reject) =>
           setTimeout(
             () => reject(new Error("Wind field fetch timeout")),
@@ -857,7 +920,9 @@ export class SimpleOrchestrator {
       // all undefined on every SUCCESSFUL route calc — silently breaking the
       // two-pass safety check, the 30% reserve enforcement, the 20% weather
       // buffer, and summary distance/ETA.
-      const routeData: any =
+      // `let`: the Phase-3 verify-and-repair pass below may replace this
+      // with a re-routed (tighter-tolerance) result.
+      let routeData: any =
         (route as any)?.content?.find((c: any) => c.type === "data")?.data ??
         route;
 
@@ -881,11 +946,14 @@ export class SimpleOrchestrator {
         .map((wp: any) => ({
           latitude: Number(wp?.latitude ?? wp?.lat),
           longitude: Number(wp?.longitude ?? wp?.lon ?? wp?.lng),
+          // Marked gateway (canal) transit leg — exempt from the crossing
+          // test; the pilotage warning covers it (buildLandCheckGeometry).
+          ...(wp?.gatewayTransit ? { gatewayTransitNext: true } : {}),
         }))
         .filter(
           (wp) => Number.isFinite(wp.latitude) && Number.isFinite(wp.longitude),
         );
-      const landCheck: LandCheckResult = routeComputationFailed
+      let landCheck: LandCheckResult = routeComputationFailed
         ? {
             status: "unchecked",
             crossings: [],
@@ -893,14 +961,143 @@ export class SimpleOrchestrator {
             reason: "route computation failed",
           }
         : await this.landQuery.checkRouteLand(waypointsForLandCheck);
-      const landClassification = classifyLandCheck(landCheck);
-      const landWarnings = landClassification.warnings;
+      // Endpoint coords enable the shore-approach exemption: sub-5 nm
+      // crossings at the geocoded (on-land) endpoints warn but don't count
+      // toward the infeasibility aggregate (dataset-fidelity artifact).
+      const landCheckEndpoints = [
+        request.departure
+          ? {
+              latitude: Number(request.departure.latitude),
+              longitude: Number(request.departure.longitude),
+            }
+          : null,
+        request.destination
+          ? {
+              latitude: Number(request.destination.latitude),
+              longitude: Number(request.destination.longitude),
+            }
+          : null,
+      ];
+      let landClassification = classifyLandCheck(landCheck, landCheckEndpoints);
       if (landCheck.status === "unchecked") {
         logger.warn(
           { planningId, reason: landCheck.reason },
           "Land-crossing check did not run — plan carries explicit 'verify against charts' warning",
         );
       }
+
+      // Phase 3 — the land check is VERIFY-AND-REPAIR for auto-avoid routes:
+      // the A* router works on 0.25° cells and Douglas-Peucker-simplified
+      // turn points, so its polyline can still clip coastline the precise
+      // NE-10m polygon check catches. Repair: ONE retry with a much tighter
+      // simplification tolerance (more turn points hugging the water
+      // corridor), adopted only if the re-check verdict actually improves
+      // and the re-check itself ran ('unchecked' must never replace a
+      // determinate verdict). If still infeasible, the plan proceeds down
+      // the (now rare) ROUTE_INFEASIBLE lane and the disagreement is logged
+      // loudly for triage — never ship a land-crossing track.
+      if (
+        !routeComputationFailed &&
+        landClassification.verdict === "infeasible" &&
+        request.routing !== "direct"
+      ) {
+        logger.warn(
+          {
+            planningId,
+            totalCrossingNm: landCheck.totalCrossingNm,
+            crossings: landCheck.crossings,
+            routeAdjustmentFailed: routeData?.routeAdjustmentFailed,
+          },
+          "Land check found crossings AFTER auto-avoid routing — retrying once with tighter simplification (repair pass)",
+        );
+        try {
+          const repairedResult = await Promise.race([
+            this.agents["route"].callTool("calculate_route", {
+              startLat: request.departure.latitude,
+              startLon: request.departure.longitude,
+              endLat: request.destination.latitude,
+              endLon: request.destination.longitude,
+              speed: request.vessel?.cruiseSpeed || 5,
+              departureTime: request.departure.time,
+              routing: "auto-avoid",
+              draftM: draftFeetToMeters(request.vessel?.draft),
+              waypoints: requestWaypoints.map((wp) => ({
+                lat: wp.latitude,
+                lon: wp.longitude,
+                ...(wp.name ? { name: wp.name } : {}),
+              })),
+              simplifyToleranceNm: REPAIR_SIMPLIFY_TOLERANCE_NM,
+            }),
+            new Promise((_, reject) =>
+              setTimeout(
+                () => reject(new Error("Route repair pass timeout")),
+                agentTimeout,
+              ),
+            ),
+          ]);
+          const repairedData: any =
+            (repairedResult as any)?.content?.find(
+              (c: any) => c.type === "data",
+            )?.data ?? repairedResult;
+          const repairedWaypoints = (
+            Array.isArray(repairedData?.waypoints) ? repairedData.waypoints : []
+          )
+            .map((wp: any) => ({
+              latitude: Number(wp?.latitude ?? wp?.lat),
+              longitude: Number(wp?.longitude ?? wp?.lon ?? wp?.lng),
+              ...(wp?.gatewayTransit ? { gatewayTransitNext: true } : {}),
+            }))
+            .filter(
+              (wp: any) =>
+                Number.isFinite(wp.latitude) && Number.isFinite(wp.longitude),
+            );
+          if (repairedWaypoints.length >= 2) {
+            const repairedCheck =
+              await this.landQuery.checkRouteLand(repairedWaypoints);
+            const repairedClassification = classifyLandCheck(
+              repairedCheck,
+              landCheckEndpoints,
+            );
+            if (
+              repairedCheck.status !== "unchecked" &&
+              repairedClassification.verdict !== "infeasible"
+            ) {
+              logger.info(
+                {
+                  planningId,
+                  verdict: repairedClassification.verdict,
+                  totalCrossingNm: repairedCheck.totalCrossingNm,
+                },
+                "Route repair pass succeeded — adopting tighter-tolerance route",
+              );
+              routeData = repairedData;
+              landCheck = repairedCheck;
+              landClassification = repairedClassification;
+            } else {
+              logger.error(
+                {
+                  planningId,
+                  repairedVerdict: repairedClassification.verdict,
+                  repairedTotalCrossingNm: repairedCheck.totalCrossingNm,
+                  repairedCrossings: repairedCheck.crossings,
+                },
+                "Route repair pass did not resolve land crossings — proceeding ROUTE_INFEASIBLE (router/checker disagreement, triage: nav-grid coastal resolution)",
+              );
+            }
+          } else {
+            logger.error(
+              { planningId },
+              "Route repair pass returned no usable waypoints — proceeding ROUTE_INFEASIBLE",
+            );
+          }
+        } catch (repairError) {
+          logger.error(
+            { planningId, repairError },
+            "Route repair pass failed — proceeding ROUTE_INFEASIBLE",
+          );
+        }
+      }
+      const landWarnings = landClassification.warnings;
 
       const routeFailure: RouteFailure | null = routeComputationFailed
         ? {
@@ -916,6 +1113,37 @@ export class SimpleOrchestrator {
             }
           : null;
       const routeInfeasible = routeFailure !== null;
+
+      // Phase 3 — surface what auto-avoid changed (INFO tier, never a
+      // warning that trips hasCriticalHazards or the coherence backstop).
+      // Suppressed entirely on ROUTE_INFEASIBLE plans: an "adjusted to stay
+      // in navigable water" note beside an infeasible banner is incoherent
+      // (the frontend also guards this — see PlannerResults).
+      const {
+        routeAdjustment,
+        warnings: routeAdjustmentWarnings,
+        cosmetic: routeAdjustmentCosmetic,
+      } = buildRouteAdjustmentInfo(
+        routeInfeasible ? null : (routeData?.autoAdjusted ?? null),
+      );
+      if (routeAdjustmentCosmetic) {
+        // Negligible adjustment (<5 nm, no gateway, no endpoint snap):
+        // nothing user-facing is emitted, but keep the data traceable.
+        logger.debug(
+          { planningId, autoAdjusted: routeData?.autoAdjusted },
+          "Cosmetic route adjustment — routeAdjustment note suppressed",
+        );
+      }
+      // Router fell back to a direct track (artifact missing, budget
+      // exceeded, …): honest ⚠️ caution; land check above still governs.
+      const adjustmentFailedWarnings: string[] =
+        routeData?.routeAdjustmentFailed
+          ? [
+              buildRouteAdjustmentFailedWarning(
+                String(routeData.routeAdjustmentFailed),
+              ),
+            ]
+          : [];
       if (routeInfeasible) {
         logger.warn(
           { planningId, routeFailure },
@@ -1300,6 +1528,11 @@ export class SimpleOrchestrator {
         id: planningId,
         timestamp: new Date().toISOString(),
         status: planStatus,
+        // Set when auto-avoid changed the route (waypoints added, gateway
+        // transits, endpoint snapped to water). Informational — never a
+        // warning tier. null when nothing changed, when the adjustment is
+        // cosmetic (<5 nm, no gateway/snap), or when the plan is infeasible.
+        routeAdjustment,
         // Set only when status is ROUTE_INFEASIBLE: why the route is not
         // navigable (land crossings with positions/lengths, or route
         // computation failure). Route geometry + warnings still ship so the
@@ -1376,6 +1609,8 @@ export class SimpleOrchestrator {
           warnings: dedupeWarnings([
             ...landWarnings, // land-crossing findings (CRITICAL / unchecked notice)
             ...reserveWarnings, // fuel/water reserve violations (CRITICAL)
+            ...adjustmentFailedWarnings, // ⚠️ auto land avoidance unavailable
+            ...routeAdjustmentWarnings, // ℹ️ auto-avoid adjustments (INFO)
             ...(coverageDisclaimer
               ? [`⚠️ COVERAGE LIMITED: ${coverageDisclaimer.message}`]
               : []),
@@ -3026,6 +3261,13 @@ export class SimpleOrchestrator {
       longitude: z.number().min(-180).max(180),
       name: z.string().max(200).optional(),
     }),
+    // Ordered intermediate waypoints (visited in order). Presence of ≥1
+    // waypoint also legitimises departure == destination (loop route) —
+    // see validateDepartureSemantics.
+    waypoints: RequestWaypointsSchema,
+    // 'auto-avoid' (DEFAULT) routes every leg through navigable water via
+    // the maritime A* router; 'direct' keeps legacy straight legs.
+    routing: RoutingModeSchema,
     vessel: z
       .object({
         cruiseSpeed: z.number().min(0.5).max(50).optional(),
@@ -3595,6 +3837,11 @@ export class SimpleOrchestrator {
       // timestamp, and the weather-optimised route so the frontend can surface
       // SAFETY_WARNING / COVERAGE_LIMITED banners, data-staleness colouring, and
       // the isochrone overlay. These were previously dropped by the mapper.
+      // Phase 3 — informational auto-avoid note: { addedWaypoints, addedNm,
+      // usedGateways, snapped, note } (frontend RouteAdjustment type).
+      // null when the route needed no adjustment; never set alongside
+      // ROUTE_INFEASIBLE.
+      routeAdjustment: plan.routeAdjustment ?? null,
       status: plan.status ?? null,
       // W2 wire contract: { reason?, crossings?: [{label?, lengthNm?}],
       // totalLandNm? } — null for feasible plans.
@@ -3609,14 +3856,23 @@ export class SimpleOrchestrator {
         bearing: route.bearing || 0,
         estimatedDuration: formatDuration(durationHours),
         estimatedDurationHours: durationHours,
-        waypoints: (route.waypoints || []).map((wp: any) => ({
-          latitude: wp.latitude || wp.lat,
-          longitude: wp.longitude || wp.lon || wp.lng,
-          name: wp.name,
-        })),
+        // Stint-5 wire contract: per-waypoint eta/leg-nm/cumulative-nm/kind/
+        // gatewayTransitNext (see WireRouteWaypoint). Request waypoints tag
+        // 'user-waypoint' rows within 0.05°. Previously this stripped
+        // everything but name/lat/lon.
+        waypoints: mapRouteWaypointsForWire(
+          route.waypoints,
+          plan.request?.waypoints,
+        ),
         departure: plan.request?.departure?.name || "Origin",
         destination: plan.request?.destination?.name || "Destination",
       },
+      // P0.4 fuel/water reserve block (stint-2 SHARED CONTRACT — fuelHours
+      // Planned/Available, waterDaysPlanned/Available, reserveFactor,
+      // warnings already merged into summary.warnings). null when the
+      // request carried no tankage fields. Previously stripped by this
+      // mapper although the risk score consumed it internally.
+      fuelWater: plan.fuelWater ?? null,
       weather: {
         departure: depWeather,
         destination: destWeather,
@@ -4246,6 +4502,20 @@ export class SimpleOrchestrator {
               : refreshedPlan;
         res.json({ success: true, plan: enrichedPlan });
       } catch (error: any) {
+        // Endpoint far inland is the caller's input, not a system failure:
+        // answer 400 with an actionable message (never a 500, never a
+        // ROUTE_INFEASIBLE plan).
+        if (isInlandEndpointError(error)) {
+          logger.warn(
+            { error: error?.message },
+            "Planning rejected — endpoint far inland",
+          );
+          res.status(400).json({
+            success: false,
+            error: INLAND_ENDPOINT_HTTP_MESSAGE,
+          });
+          return;
+        }
         logger.error({ error }, "Planning failed");
         res.status(500).json({
           success: false,
@@ -4519,6 +4789,20 @@ export class SimpleOrchestrator {
               : { ...response, ...(riskScore ? { riskScore } : {}) };
         res.json(enriched);
       } catch (error: any) {
+        // Endpoint far inland is the caller's input, not a system failure:
+        // answer 400 with an actionable message (never a 500, never a
+        // ROUTE_INFEASIBLE plan).
+        if (isInlandEndpointError(error)) {
+          logger.warn(
+            { error: error?.message },
+            "Planning rejected — endpoint far inland",
+          );
+          res.status(400).json({
+            success: false,
+            error: INLAND_ENDPOINT_HTTP_MESSAGE,
+          });
+          return;
+        }
         logger.error({ error }, "Planning failed");
         res.status(500).json({
           success: false,

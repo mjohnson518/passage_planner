@@ -39,7 +39,13 @@ export class LandQueryService {
   ) {}
 
   async checkRouteLand(
-    waypoints: Array<{ latitude: number; longitude: number }>,
+    waypoints: Array<{
+      latitude: number;
+      longitude: number;
+      /** Leg from this point to the next is a marked gateway (canal) transit —
+       * exempt from the crossing test (see buildLandCheckGeometry). */
+      gatewayTransitNext?: boolean | string;
+    }>,
     opts: LandQueryOptions = {},
   ): Promise<LandCheckResult> {
     const unchecked = (reason: string): LandCheckResult => ({

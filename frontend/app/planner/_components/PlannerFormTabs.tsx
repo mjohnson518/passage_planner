@@ -7,7 +7,7 @@ import { MapPin, Calendar, Ship } from "lucide-react";
 import { RouteTabPanel } from "./RouteTabPanel";
 import { DetailsTabPanel } from "./DetailsTabPanel";
 import { PreferencesTabPanel } from "./PreferencesTabPanel";
-import type { PlannerFormData } from "./planner-form-types";
+import type { PlannerFormData, Waypoint } from "./planner-form-types";
 import type { PassagePlanningResponse } from "../../../lib/services/passagePlanningService";
 
 interface PlannerFormTabsProps {
@@ -18,7 +18,8 @@ interface PlannerFormTabsProps {
   passagePlan: PassagePlanningResponse | null;
   onAddWaypoint: () => void;
   onRemoveWaypoint: (id: string) => void;
-  onUpdateWaypoint: (id: string, name: string) => void;
+  onUpdateWaypoint: (id: string, patch: Partial<Omit<Waypoint, "id">>) => void;
+  onMoveWaypoint: (id: string, direction: "up" | "down") => void;
 }
 
 export function PlannerFormTabs({
@@ -30,6 +31,7 @@ export function PlannerFormTabs({
   onAddWaypoint,
   onRemoveWaypoint,
   onUpdateWaypoint,
+  onMoveWaypoint,
 }: PlannerFormTabsProps) {
   return (
     <Tabs value={activeTab} onValueChange={onTabChange} className="w-full">
@@ -67,6 +69,7 @@ export function PlannerFormTabs({
           onAddWaypoint={onAddWaypoint}
           onRemoveWaypoint={onRemoveWaypoint}
           onUpdateWaypoint={onUpdateWaypoint}
+          onMoveWaypoint={onMoveWaypoint}
         />
         <DetailsTabPanel formData={formData} setFormData={setFormData} />
         <PreferencesTabPanel

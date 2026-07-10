@@ -67,6 +67,43 @@ export interface PassagePlanningRequest {
    *  on board. Server appends expiry warnings to safety.warnings. Advisory
    *  only; never blocks the plan. */
   crewIds?: string[];
+  /** Ordered intermediate waypoints the route must pass through (server cap:
+   *  200). Loop routes (departure == destination) are legal only when at
+   *  least one waypoint is present. */
+  waypoints?: Array<{ latitude: number; longitude: number; name?: string }>;
+  /** Routing mode. 'auto-avoid' (the server default) routes around land via
+   *  the navigation grid + canal gateways; 'direct' is the legacy
+   *  great-circle behavior. The planner always sends 'auto-avoid'
+   *  explicitly. */
+  routing?: "auto-avoid" | "direct";
+}
+
+/** Classification of each waypoint on the returned route. */
+export type RouteWaypointKind =
+  | "departure"
+  | "user-waypoint"
+  | "computed-waypoint"
+  | "gateway"
+  | "destination";
+
+/**
+ * One waypoint of the computed route as returned by
+ * POST /api/passage-planning/analyze (`mapPlanToAnalyzeResponse`).
+ */
+export interface RouteWaypoint {
+  latitude: number;
+  longitude: number;
+  name?: string;
+  /** ETA at this waypoint (ISO-8601), chained from `departure.time`. */
+  eta?: string;
+  /** Leg distance from the previous waypoint, nautical miles. */
+  distanceFromPreviousNm?: number;
+  /** Running distance from departure, nautical miles. */
+  cumulativeDistanceNm?: number;
+  kind: RouteWaypointKind;
+  /** Gateway key (e.g. "panama") when the leg to the NEXT waypoint is a
+   *  canal transit. */
+  gatewayTransitNext?: string;
 }
 
 /**
@@ -105,6 +142,25 @@ export interface RouteFailure {
   totalLandNm?: number;
 }
 
+/**
+ * Auto-reroute metadata — present when the router automatically adjusted the
+ * requested route to keep it in navigable water (rounding headlands,
+ * threading canals, snapping endpoints to the nearest water). Informational
+ * — the adjusted route IS the plan; this is not a warning.
+ */
+export interface RouteAdjustment {
+  /** Number of waypoints the router inserted vs the direct route. */
+  addedWaypoints: number;
+  /** Extra distance vs the direct great-circle route, nautical miles. */
+  addedNm: number;
+  /** Named gateways the adjusted route transits, e.g. "Panama Canal". */
+  usedGateways: string[];
+  /** True when departure/destination were moved to nearest navigable water. */
+  snapped: boolean;
+  /** Human-readable summary authored by the orchestrator. */
+  note: string;
+}
+
 export interface CoverageDisclaimer {
   outOfCoveragePoint: { lat: number; lon: number; label?: string };
   departureRegion: string | null;
@@ -125,6 +181,10 @@ export interface PassagePlanningResponse {
    *  when status === ROUTE_INFEASIBLE, may accompany a CRITICAL warning for
    *  smaller headland clips. */
   routeFailure?: RouteFailure | null;
+  /** Present when the router automatically adjusted the route to stay in
+   *  navigable water (emitted by mapPlanToAnalyzeResponse). Render as an
+   *  informational note — never warning-styled. */
+  routeAdjustment?: RouteAdjustment | null;
   /** Weather-optimized route (isochrone), when available */
   weatherRoute?: {
     waypoints?: Array<{ latitude: number; longitude: number; name?: string }>;
@@ -148,11 +208,7 @@ export interface PassagePlanningResponse {
     bearing: number;
     estimatedDuration: string;
     estimatedDurationHours: number;
-    waypoints: Array<{
-      latitude: number;
-      longitude: number;
-      name?: string;
-    }>;
+    waypoints: RouteWaypoint[];
     departure: string;
     destination: string;
   };

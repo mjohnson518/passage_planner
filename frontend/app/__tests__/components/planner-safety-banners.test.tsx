@@ -40,8 +40,11 @@ describe("PlannerSafetyBanners — ROUTE_INFEASIBLE", () => {
 
     const banner = screen.getByTestId("planner-route-infeasible-banner");
     expect(banner).toHaveAttribute("role", "alert");
-    expect(banner).toHaveTextContent(/route not navigable as planned/i);
+    expect(banner).toHaveTextContent(/unable to compute a navigable route/i);
     expect(banner).toHaveTextContent("Route crosses 212.4 nm of land.");
+    expect(banner).toHaveTextContent(
+      /usually means a coordinate is far inland or a temporary routing failure — verify positions and try again/i,
+    );
     expect(banner).toHaveTextContent(/Newfoundland — 145\.2 nm over land/);
     expect(banner).toHaveTextContent(/Nova Scotia — 67\.2 nm over land/);
     expect(banner).toHaveTextContent("Do not use this plan for navigation.");
@@ -57,6 +60,7 @@ describe("PlannerSafetyBanners — ROUTE_INFEASIBLE", () => {
     const banner = screen.getByTestId("planner-route-infeasible-banner");
     expect(banner).toHaveTextContent(/crosses land/i);
     expect(banner).toHaveTextContent("Do not use this plan for navigation.");
+    expect(banner).toHaveTextContent(/unable to compute a navigable route/i);
   });
 });
 

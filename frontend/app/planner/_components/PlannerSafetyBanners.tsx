@@ -11,8 +11,10 @@ export function PlannerSafetyBanners({
   const routeFailure = passagePlan.routeFailure;
   return (
     <>
-      {/* ROUTE_INFEASIBLE — highest-precedence status. The computed route is
-          not navigable (crosses land); the plan must never be used. */}
+      {/* ROUTE_INFEASIBLE — highest-precedence status. Now rare: the router
+          auto-adjusts routes to stay in navigable water, so this only fires
+          for far-inland coordinates or an internal routing failure. The plan
+          must never be used. */}
       {passagePlan.status === "ROUTE_INFEASIBLE" && (
         <div
           className="rounded-md border-2 border-destructive bg-destructive/5 px-5 py-4"
@@ -20,11 +22,15 @@ export function PlannerSafetyBanners({
           data-testid="planner-route-infeasible-banner"
         >
           <p className="font-bold text-destructive text-base uppercase tracking-wide mb-1">
-            ⚠ Route not navigable as planned
+            ⚠ Unable to compute a navigable route
           </p>
           <p className="text-destructive/80 text-sm mb-2">
             {routeFailure?.reason ||
               "The computed route crosses land and cannot be sailed as planned."}
+          </p>
+          <p className="text-destructive/80 text-sm mb-2">
+            This usually means a coordinate is far inland or a temporary routing
+            failure — verify positions and try again.
           </p>
           {routeFailure?.crossings && routeFailure.crossings.length > 0 && (
             <div className="text-destructive/80 text-sm mb-2">

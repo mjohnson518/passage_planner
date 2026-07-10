@@ -8,8 +8,32 @@
  *    (candidate.plan) instead of the mapped analyze shape
  *    (candidate.analysis), crashing the results renderer.
  */
-import { act, renderHook } from "@testing-library/react";
+import {
+  act,
+  renderHook,
+  render,
+  screen,
+  fireEvent,
+} from "@testing-library/react";
 import { toast } from "sonner";
+
+// lucide-react ships untranspiled ESM which jest's transformIgnorePatterns
+// does not cover — mock every icon with an inert svg (same pattern as
+// departure-ui.test.tsx). Needed by the RouteTabPanel render tests below.
+jest.mock("lucide-react", () => {
+  const ReactLib = require("react");
+  const MockIcon = (props: { className?: string }) =>
+    ReactLib.createElement("svg", {
+      "data-testid": "lucide-mock",
+      className: props.className,
+    });
+  return new Proxy(
+    {},
+    {
+      get: (_target, name) => (name === "__esModule" ? true : MockIcon),
+    },
+  );
+});
 import {
   planPassage,
   comparePassages,
@@ -20,6 +44,9 @@ import {
   combineDeparture,
   validateDeparture,
 } from "../../planner/_components/usePlannerState";
+import { Tabs } from "../../components/ui/tabs";
+import { RouteTabPanel } from "../../planner/_components/RouteTabPanel";
+import type { Waypoint } from "../../planner/_components/planner-form-types";
 
 jest.mock("../../../lib/services/passagePlanningService", () => ({
   planPassage: jest.fn(),
@@ -353,5 +380,306 @@ describe("usePlannerState compare flow — mapped shape selection", () => {
 
     expect(result.current.passagePlan).toBe(analysis1);
     expect(result.current.selectedCompareIndex).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Waypoint editor (stint 5) — user waypoints must reach the wire, in order,
+// and a coordinate-less row must BLOCK the submit (never be silently dropped;
+// silently dropping user waypoints was the verified live defect).
+// ---------------------------------------------------------------------------
+
+const futureDay = () => new Date(Date.now() + 24 * 60 * 60 * 1000);
+
+const wp = (
+  id: string,
+  name: string,
+  latitude?: number,
+  longitude?: number,
+): Waypoint => ({ id, name, latitude, longitude });
+
+describe("usePlannerState handleSubmit — waypoints", () => {
+  it("sends coordinate-bearing waypoints in order with routing 'auto-avoid'", async () => {
+    mockPlanPassage.mockResolvedValue(analyzeResult());
+    const { result } = renderHook(() => usePlannerState());
+    fillForm(result, {
+      departureDate: futureDay(),
+      waypoints: [
+        wp("a", "Cape Cod Canal", 41.7746, -70.5),
+        wp("b", "Isles of Shoals", 42.987, -70.6231),
+      ],
+    });
+
+    await act(async () => {
+      await result.current.handleSubmit();
+    });
+
+    expect(mockPlanPassage).toHaveBeenCalledTimes(1);
+    const request = mockPlanPassage.mock.calls[0][0];
+    expect(request.waypoints).toEqual([
+      { latitude: 41.7746, longitude: -70.5, name: "Cape Cod Canal" },
+      { latitude: 42.987, longitude: -70.6231, name: "Isles of Shoals" },
+    ]);
+    expect(request.routing).toBe("auto-avoid");
+  });
+
+  it("sends routing 'auto-avoid' explicitly even with no waypoints", async () => {
+    mockPlanPassage.mockResolvedValue(analyzeResult());
+    const { result } = renderHook(() => usePlannerState());
+    fillForm(result, { departureDate: futureDay() });
+
+    await act(async () => {
+      await result.current.handleSubmit();
+    });
+
+    const request = mockPlanPassage.mock.calls[0][0];
+    expect(request.routing).toBe("auto-avoid");
+    expect(request.waypoints).toBeUndefined();
+  });
+
+  it("blocks submit and names the row when a waypoint has no coordinates", async () => {
+    const { result } = renderHook(() => usePlannerState());
+    fillForm(result, {
+      departureDate: futureDay(),
+      waypoints: [
+        wp("a", "Cape Cod Canal", 41.7746, -70.5),
+        wp("b", "somewher"), // typed but never picked from the dropdown
+      ],
+    });
+
+    await act(async () => {
+      await result.current.handleSubmit();
+    });
+
+    expect(mockPlanPassage).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(
+      expect.stringMatching(/Waypoint 2 .*has no location/),
+    );
+    expect(result.current.loading).toBe(false);
+  });
+
+  it("legacy persisted name-only waypoints block the submit instead of crashing or being dropped", async () => {
+    const { result } = renderHook(() => usePlannerState());
+    // Pre-coordinate schema: rows persisted as {id, name} (old lat/lng keys
+    // may linger at runtime — they are not read).
+    const legacy = { id: "1", name: "Old Note", lat: 41, lng: -70 } as any;
+    fillForm(result, { departureDate: futureDay(), waypoints: [legacy] });
+
+    await act(async () => {
+      await result.current.handleSubmit();
+    });
+
+    expect(mockPlanPassage).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(
+      expect.stringMatching(/Waypoint 1 .*has no location/),
+    );
+  });
+
+  it("moveWaypoint reorders the request waypoints", async () => {
+    mockPlanPassage.mockResolvedValue(analyzeResult());
+    const { result } = renderHook(() => usePlannerState());
+    fillForm(result, {
+      departureDate: futureDay(),
+      waypoints: [
+        wp("a", "First", 41.0, -70.0),
+        wp("b", "Second", 42.0, -69.0),
+      ],
+    });
+
+    act(() => {
+      result.current.moveWaypoint("b", "up");
+    });
+    await act(async () => {
+      await result.current.handleSubmit();
+    });
+
+    expect(mockPlanPassage.mock.calls[0][0].waypoints).toEqual([
+      { latitude: 42.0, longitude: -69.0, name: "Second" },
+      { latitude: 41.0, longitude: -70.0, name: "First" },
+    ]);
+  });
+
+  it("allows a loop route (departure == destination) when a valid waypoint exists", async () => {
+    mockPlanPassage.mockResolvedValue(analyzeResult());
+    const { result } = renderHook(() => usePlannerState());
+    fillForm(result, {
+      departureDate: futureDay(),
+      destination: "Boston, MA",
+      destinationCoords: { latitude: 42.36, longitude: -71.05 }, // == departure
+      waypoints: [wp("a", "Provincetown", 42.0587, -70.1787)],
+    });
+
+    await act(async () => {
+      await result.current.handleSubmit();
+    });
+
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(mockPlanPassage).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks a loop route with no waypoints", async () => {
+    const { result } = renderHook(() => usePlannerState());
+    fillForm(result, {
+      departureDate: futureDay(),
+      destination: "Boston, MA",
+      destinationCoords: { latitude: 42.36, longitude: -71.05 }, // == departure
+    });
+
+    await act(async () => {
+      await result.current.handleSubmit();
+    });
+
+    expect(mockPlanPassage).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(
+      expect.stringMatching(/same place .*add at least one waypoint/i),
+    );
+  });
+
+  it("passes waypoints through the compare path too", async () => {
+    const futureIso = new Date(Date.now() + 6 * 3600_000).toISOString();
+    mockComparePassages.mockResolvedValue({
+      success: true,
+      candidates: [],
+      bestIndex: null,
+      summary: [],
+    });
+    const { result } = renderHook(() => usePlannerState());
+    fillForm(result, {
+      departureDate: futureDay(),
+      waypoints: [wp("a", "Cape Cod Canal", 41.7746, -70.5)],
+    });
+    act(() => {
+      result.current.setCompareEnabled(true);
+      result.current.setCompareCandidates([futureIso]);
+    });
+
+    await act(async () => {
+      await result.current.handleSubmit();
+    });
+
+    expect(mockComparePassages).toHaveBeenCalledTimes(1);
+    const request = mockComparePassages.mock.calls[0][0];
+    expect(request.waypoints).toEqual([
+      { latitude: 41.7746, longitude: -70.5, name: "Cape Cod Canal" },
+    ]);
+    expect(request.routing).toBe("auto-avoid");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// RouteTabPanel waypoint editor — PortSelector-backed rows wired to the real
+// hook handlers.
+// ---------------------------------------------------------------------------
+
+let plannerRef: ReturnType<typeof usePlannerState>;
+function EditorHarness() {
+  const planner = usePlannerState();
+  plannerRef = planner;
+  return (
+    <Tabs value="route">
+      <RouteTabPanel
+        formData={planner.formData}
+        setFormData={planner.setFormData}
+        onAddWaypoint={planner.addWaypoint}
+        onRemoveWaypoint={planner.removeWaypoint}
+        onUpdateWaypoint={planner.updateWaypoint}
+        onMoveWaypoint={planner.moveWaypoint}
+      />
+    </Tabs>
+  );
+}
+
+describe("RouteTabPanel — waypoint editor rows", () => {
+  it("adds a row, geocodes via PortSelector, and shows the lat/lon readout", () => {
+    render(<EditorHarness />);
+
+    fireEvent.click(screen.getByTestId("planner-add-waypoint"));
+    const input = screen.getByPlaceholderText(/^Waypoint 1/);
+
+    // Before a location is picked the row is flagged, not silently valid.
+    expect(
+      screen.getByTestId("planner-waypoint-0-no-coords"),
+    ).toBeInTheDocument();
+
+    // Local fast-path match renders synchronously; picking it stores coords.
+    fireEvent.change(input, { target: { value: "Miami" } });
+    fireEvent.click(screen.getByText("Miami, FL"));
+
+    expect(plannerRef.formData.waypoints).toHaveLength(1);
+    expect(plannerRef.formData.waypoints[0]).toMatchObject({
+      name: "Miami, FL",
+      latitude: 25.7617,
+      longitude: -80.1918,
+    });
+    expect(screen.getByTestId("planner-waypoint-0-coords")).toHaveTextContent(
+      "25.7617, -80.1918",
+    );
+  });
+
+  it("clears stale coordinates when the label is edited after a pick", () => {
+    render(<EditorHarness />);
+    fireEvent.click(screen.getByTestId("planner-add-waypoint"));
+    const input = screen.getByPlaceholderText(/^Waypoint 1/);
+    fireEvent.change(input, { target: { value: "Miami" } });
+    fireEvent.click(screen.getByText("Miami, FL"));
+
+    fireEvent.change(input, { target: { value: "Bost" } });
+
+    // The row must never keep pointing at Miami under a different label.
+    expect(plannerRef.formData.waypoints[0].latitude).toBeUndefined();
+    expect(plannerRef.formData.waypoints[0].longitude).toBeUndefined();
+    expect(
+      screen.getByTestId("planner-waypoint-0-no-coords"),
+    ).toBeInTheDocument();
+  });
+
+  it("reorder buttons swap rows; boundary buttons are disabled", () => {
+    render(<EditorHarness />);
+    act(() => {
+      plannerRef.setFormData((prev) => ({
+        ...prev,
+        waypoints: [
+          wp("a", "First", 41.0, -70.0),
+          wp("b", "Second", 42.0, -69.0),
+        ],
+      }));
+    });
+
+    expect(screen.getByTestId("planner-waypoint-0-up")).toBeDisabled();
+    expect(screen.getByTestId("planner-waypoint-1-down")).toBeDisabled();
+
+    fireEvent.click(screen.getByTestId("planner-waypoint-1-up"));
+
+    expect(plannerRef.formData.waypoints.map((w) => w.id)).toEqual(["b", "a"]);
+  });
+
+  it("renders legacy name-only waypoints (persisted form state) without crashing", () => {
+    render(<EditorHarness />);
+    act(() => {
+      plannerRef.setFormData((prev) => ({
+        ...prev,
+        waypoints: [{ id: "1", name: "Old Note", lat: 41, lng: -70 } as any],
+      }));
+    });
+
+    // Renders as a coordinate-less row (old lat/lng keys are ignored).
+    expect(screen.getByDisplayValue("Old Note")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("planner-waypoint-0-no-coords"),
+    ).toBeInTheDocument();
+  });
+
+  it("remove button deletes the row", () => {
+    render(<EditorHarness />);
+    act(() => {
+      plannerRef.setFormData((prev) => ({
+        ...prev,
+        waypoints: [wp("a", "First", 41.0, -70.0)],
+      }));
+    });
+
+    fireEvent.click(screen.getByTestId("planner-waypoint-0-remove"));
+
+    expect(plannerRef.formData.waypoints).toHaveLength(0);
   });
 });

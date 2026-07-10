@@ -1,0 +1,60 @@
+{
+  "datasetVersion": "ne_10m_v1ac90796408b",
+  "builtAt": "2026-07-10T09:12:04.059Z",
+  "resolution": 0.25,
+  "dims": {
+    "width": 1440,
+    "height": 720
+  },
+  "sha256": "b7b804923add21ae13fb0b3e2ef33401bdf264b1cadd1c8b03417f23afbc1bad",
+  "gateways": [
+    {
+      "key": "kiel",
+      "name": "Kiel Canal (Nord-Ostsee-Kanal)",
+      "kind": "canal",
+      "entrance": {
+        "lat": 53.89,
+        "lon": 9.13
+      },
+      "exit": {
+        "lat": 54.37,
+        "lon": 10.15
+      },
+      "maxDraftM": 9.5,
+      "transitNm": 53,
+      "notes": "Locks at both ends; small craft transit in daylight, pilotage above size thresholds. North Sea entrance Brunsbüttel, Baltic exit Kiel-Holtenau."
+    },
+    {
+      "key": "panama",
+      "name": "Panama Canal",
+      "kind": "canal",
+      "entrance": {
+        "lat": 9.36,
+        "lon": -79.92
+      },
+      "exit": {
+        "lat": 8.93,
+        "lon": -79.56
+      },
+      "maxDraftM": 15.2,
+      "transitNm": 40,
+      "notes": "Pilotage compulsory; transit booking and admeasurement required. Atlantic entrance Cristóbal, Pacific exit Balboa."
+    },
+    {
+      "key": "suez",
+      "name": "Suez Canal",
+      "kind": "canal",
+      "entrance": {
+        "lat": 31.26,
+        "lon": 32.31
+      },
+      "exit": {
+        "lat": 29.93,
+        "lon": 32.55
+      },
+      "maxDraftM": 20.1,
+      "transitNm": 105,
+      "notes": "Convoy transit with compulsory pilotage; northbound/southbound convoys scheduled daily. Mediterranean entrance Port Said, Red Sea exit Suez."
+    }
+  ]
+}

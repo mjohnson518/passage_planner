@@ -81,6 +81,80 @@ describe("classifyLandCheck — graded policy thresholds", () => {
     expect(verdict).toBe("clip-warning");
   });
 
+  describe("endpoint shore-approach exemption", () => {
+    // Boston departure: geocoded waterfront is inside the NE-10m coastline,
+    // so the first leg to the nearest water-cell centre "crosses" the urban
+    // shore a real vessel leaves via the marked channel.
+    const boston = { latitude: 42.3601, longitude: -71.0589 };
+    const portland = { latitude: 43.6591, longitude: -70.2568 };
+
+    it("sub-5 nm crossings AT the endpoints do not count toward the 10 nm aggregate", () => {
+      // 4.98 at the departure + 0.7 at the destination + 4.51 + 0.77 mid-route
+      // (the stint-4 Boston→Portland repair-route residual: raw total 10.96).
+      const { verdict, warnings } = classifyLandCheck(
+        result({
+          status: "crossing",
+          crossings: [
+            crossing(4.98, 42.36, -71.059), // at departure
+            crossing(4.51, 42.625, -70.625), // Cape Ann — counted
+            crossing(0.77, 42.437, -70.933), // Marblehead — counted
+            crossing(0.7, 43.655, -70.242), // at destination
+          ],
+          totalCrossingNm: 10.96,
+        }),
+        [boston, portland],
+      );
+      // Counted aggregate 5.28 ≤ 10 and singles ≤ 5 ⇒ clip warnings, not
+      // infeasible. Every crossing STILL warns (nothing hidden).
+      expect(verdict).toBe("clip-warning");
+      expect(warnings.filter((w) => w.includes("🔴 CRITICAL"))).toHaveLength(4);
+    });
+
+    it("an endpoint-adjacent crossing > 5 nm still makes the route infeasible", () => {
+      const { verdict } = classifyLandCheck(
+        result({
+          status: "crossing",
+          crossings: [crossing(5.5, 42.36, -71.059)],
+          totalCrossingNm: 5.5,
+        }),
+        [boston, portland],
+      );
+      expect(verdict).toBe("infeasible");
+    });
+
+    it("crossings far from both endpoints are never exempt", () => {
+      const { verdict } = classifyLandCheck(
+        result({
+          status: "crossing",
+          crossings: [
+            crossing(4, 43.0, -70.5),
+            crossing(4, 42.9, -70.5),
+            crossing(4, 42.8, -70.5),
+          ],
+          totalCrossingNm: 12,
+        }),
+        [boston, portland],
+      );
+      expect(verdict).toBe("infeasible");
+    });
+
+    it("without endpoint coords the legacy behavior is unchanged", () => {
+      const { verdict } = classifyLandCheck(
+        result({
+          status: "crossing",
+          crossings: [
+            crossing(4.98, 42.36, -71.059),
+            crossing(4.51, 42.625, -70.625),
+            crossing(0.77, 42.437, -70.933),
+            crossing(0.7, 43.655, -70.242),
+          ],
+          totalCrossingNm: 10.96,
+        }),
+      );
+      expect(verdict).toBe("infeasible");
+    });
+  });
+
   it("small clips ⇒ clip-warning verdict with CRITICAL warnings naming each position", () => {
     const { verdict, warnings } = classifyLandCheck(
       result({
@@ -215,6 +289,47 @@ describe("buildLandCheckGeometry — [lon,lat] order + antimeridian split", () =
         { latitude: 2, longitude: 2 },
       ]),
     ).toBeNull();
+  });
+
+  it("splits at a marked gateway transit leg — the canal hop itself is exempt", () => {
+    // Caribbean approach → Panama entrance —[canal]→ Panama exit → Pacific.
+    const geom = buildLandCheckGeometry([
+      { latitude: 9.8, longitude: -79.9 },
+      { latitude: 9.36, longitude: -79.92, gatewayTransitNext: true },
+      { latitude: 8.93, longitude: -79.56 },
+      { latitude: 8.5, longitude: -79.4 },
+    ]);
+    expect(geom?.type).toBe("MultiLineString");
+    const parts = (geom as any).coordinates as number[][][];
+    expect(parts).toHaveLength(2);
+    // Chain 1 ends AT the entrance portal; chain 2 resumes AT the exit portal
+    // — every water leg stays covered, only the designed transit is skipped.
+    expect(parts[0]).toEqual([
+      [-79.9, 9.8],
+      [-79.92, 9.36],
+    ]);
+    expect(parts[1]).toEqual([
+      [-79.56, 8.93],
+      [-79.4, 8.5],
+    ]);
+  });
+
+  it("returns null when the ONLY leg is a gateway transit (degrades to unchecked, never clear)", () => {
+    expect(
+      buildLandCheckGeometry([
+        { latitude: 9.36, longitude: -79.92, gatewayTransitNext: true },
+        { latitude: 8.93, longitude: -79.56 },
+      ]),
+    ).toBeNull();
+  });
+
+  it("does not split on unmarked waypoints (flag must be explicit)", () => {
+    const geom = buildLandCheckGeometry([
+      { latitude: 1, longitude: 1 },
+      { latitude: 2, longitude: 2 },
+      { latitude: 3, longitude: 3 },
+    ]);
+    expect(geom?.type).toBe("LineString");
   });
 });
 

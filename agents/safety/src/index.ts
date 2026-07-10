@@ -839,14 +839,15 @@ export class SafetyAgent {
           );
           for (let s = 1; s <= numSamples; s++) {
             const fraction = s / (numSamples + 1);
-            const intPoint = {
-              latitude:
-                segment.from.latitude +
-                (segment.to.latitude - segment.from.latitude) * fraction,
-              longitude:
-                segment.from.longitude +
-                (segment.to.longitude - segment.from.longitude) * fraction,
-            };
+            // SAFETY: interpolate along the great circle, never linearly in
+            // raw lon/lat. Linear interpolation across the antimeridian
+            // (e.g. Suva 178.44°E → Papeete 149.56°W) walks the LONG way
+            // around the planet and samples depth in the wrong ocean.
+            const intPoint = this.greatCircleInterpolate(
+              segment.from,
+              segment.to,
+              fraction,
+            );
             await checkDepthAtPoint(intPoint);
           }
         }
@@ -1711,6 +1712,61 @@ export class SafetyAgent {
     }
 
     return procedures;
+  }
+
+  /**
+   * Spherical linear interpolation (SLERP) along a great-circle arc.
+   * Mirrors AreaChecker.greatCircleInterpolate (utils/area-checker.ts).
+   *
+   * SAFETY: linear lat/lon interpolation is wrong for segments crossing the
+   * antimeridian — it interpolates the long way around the planet (found in
+   * stint-3 verification: Suva→Papeete depth samples landed at 123°E/40°W).
+   * SLERP via 3D Cartesian handles the antimeridian and long offshore legs
+   * correctly; atan2 re-normalizes longitude to [-180, 180].
+   */
+  private greatCircleInterpolate(
+    start: { latitude: number; longitude: number },
+    end: { latitude: number; longitude: number },
+    fraction: number,
+  ): { latitude: number; longitude: number } {
+    const toRad = (deg: number) => (deg * Math.PI) / 180;
+    const toDeg = (rad: number) => (rad * 180) / Math.PI;
+
+    const lat1 = toRad(start.latitude);
+    const lon1 = toRad(start.longitude);
+    const lat2 = toRad(end.latitude);
+    const lon2 = toRad(end.longitude);
+
+    // Convert to 3D unit-sphere Cartesian
+    const x1 = Math.cos(lat1) * Math.cos(lon1);
+    const y1 = Math.cos(lat1) * Math.sin(lon1);
+    const z1 = Math.sin(lat1);
+
+    const x2 = Math.cos(lat2) * Math.cos(lon2);
+    const y2 = Math.cos(lat2) * Math.sin(lon2);
+    const z2 = Math.sin(lat2);
+
+    const dot = Math.min(1, Math.max(-1, x1 * x2 + y1 * y2 + z1 * z2));
+    const omega = Math.acos(dot);
+
+    let x: number, y: number, z: number;
+    if (omega < 1e-10) {
+      x = x1;
+      y = y1;
+      z = z1;
+    } else {
+      const sinOmega = Math.sin(omega);
+      const a = Math.sin((1 - fraction) * omega) / sinOmega;
+      const b = Math.sin(fraction * omega) / sinOmega;
+      x = a * x1 + b * x2;
+      y = a * y1 + b * y2;
+      z = a * z1 + b * z2;
+    }
+
+    return {
+      latitude: toDeg(Math.asin(Math.min(1, Math.max(-1, z)))),
+      longitude: toDeg(Math.atan2(y, x)),
+    };
   }
 
   private calculateDistance(from: any, to: any): number {
