@@ -18,6 +18,58 @@ interface DetailsTabPanelProps {
   setFormData: Dispatch<SetStateAction<PlannerFormData>>;
 }
 
+/** True when `a` and `b` fall on the same local calendar day. */
+export function isSameLocalDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+/**
+ * Default departure time for a same-day departure: the next full hour
+ * ("HH:00"). A bare calendar pick lands on local midnight, which for "today"
+ * is already in the past and (correctly) trips the past-departure guard —
+ * this default keeps the combined departure in the immediate future instead.
+ * After 23:00 the next full hour would roll into tomorrow, so fall back to
+ * the current time (an immediate departure) rather than silently moving the
+ * departure to a different day.
+ */
+export function defaultDepartureTimeForToday(now: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const next = new Date(now.getTime());
+  next.setMinutes(0, 0, 0);
+  next.setHours(next.getHours() + 1);
+  if (!isSameLocalDay(next, now)) {
+    return `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  }
+  return `${pad(next.getHours())}:00`;
+}
+
+/**
+ * Form update applied when the user picks a departure date. Picking "today"
+ * while no explicit time is set yet defaults `departureTime` to the next
+ * full hour (see defaultDepartureTimeForToday); an explicit time the user
+ * already entered is never overwritten. Exported for tests.
+ */
+export function applyDepartureDateChange(
+  prev: PlannerFormData,
+  date: Date | undefined,
+  now: Date = new Date(),
+): PlannerFormData {
+  const departureDate = date || now;
+  const needsTimeDefault =
+    !prev.departureTime && isSameLocalDay(departureDate, now);
+  return {
+    ...prev,
+    departureDate,
+    ...(needsTimeDefault
+      ? { departureTime: defaultDepartureTimeForToday(now) }
+      : {}),
+  };
+}
+
 export function DetailsTabPanel({
   formData,
   setFormData,
@@ -36,17 +88,38 @@ export function DetailsTabPanel({
             intentionally client-specific, so the hydration mismatch on
             the rendered date text is expected and suppressed here. */}
         <div suppressHydrationWarning>
-          <Label htmlFor="departure-date">Departure Date & Time *</Label>
-          <DatePicker
-            date={formData.departureDate}
-            onDateChange={(date) =>
-              setFormData((prev) => ({
-                ...prev,
-                // oxlint-disable-next-line react-doctor/rendering-hydration-mismatch-time -- runs in an event handler, not on the render path.
-                departureDate: date || new Date(),
-              }))
-            }
-          />
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <Label htmlFor="departure-date">Departure Date *</Label>
+              <DatePicker
+                date={formData.departureDate}
+                onDateChange={(date) =>
+                  // oxlint-disable-next-line react-doctor/rendering-hydration-mismatch-time -- runs in an event handler, not on the render path.
+                  setFormData((prev) => applyDepartureDateChange(prev, date))
+                }
+                className="w-full"
+              />
+            </div>
+            <div>
+              <Label htmlFor="departure-time">Departure Time (local)</Label>
+              <Input
+                id="departure-time"
+                data-testid="planner-departure-time"
+                type="time"
+                value={formData.departureTime ?? ""}
+                onChange={(e) =>
+                  setFormData((prev) => ({
+                    ...prev,
+                    departureTime: e.target.value,
+                  }))
+                }
+              />
+            </div>
+          </div>
+          <p className="text-xs text-muted-foreground mt-1">
+            Times are local. A date picked without a time departs at local
+            midnight; picking today fills in the next full hour for you.
+          </p>
         </div>
 
         <div>

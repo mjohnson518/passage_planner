@@ -37,6 +37,18 @@ import { WEATHER_CACHE_TTL_S } from "../constants/safety-thresholds";
 const WEATHER_API = "https://api.open-meteo.com/v1/forecast";
 const MARINE_API = "https://marine-api.open-meteo.com/v1/marine";
 
+/**
+ * Open-Meteo hard-caps `forecast_days` at 16 (wind/weather); its wave models
+ * end near day 10 (null rows beyond, finite-gated below). Values outside 1..16
+ * make the API 400, so clamp defensively. Ceil (never floor) a fractional
+ * request — rounding DOWN would silently shorten coverage, which is the unsafe
+ * direction for an arrival-day forecast.
+ */
+export function clampOpenMeteoForecastDays(days: number): number {
+  if (!Number.isFinite(days)) return 7;
+  return Math.min(16, Math.max(1, Math.ceil(days)));
+}
+
 // Models Open-Meteo exposes that we surface in the multi-model comparison
 // view (R1). Keeping the list short and curated — three is a useful number
 // for sailor cognitive load; more would surface noise.
@@ -108,7 +120,8 @@ export class OpenMeteoWeatherService {
     longitude: number,
     forecastDays = 7,
   ): Promise<MarineWeatherForecast> {
-    const cacheKey = `openmeteo:marine:${latitude.toFixed(3)}:${longitude.toFixed(3)}:${forecastDays}`;
+    const days = clampOpenMeteoForecastDays(forecastDays);
+    const cacheKey = `openmeteo:marine:${latitude.toFixed(3)}:${longitude.toFixed(3)}:${days}`;
     const cached = await this.cache.get<MarineWeatherForecast>(cacheKey);
     if (cached) {
       // SAFETY: rehydrate ALL Date fields (periods[].startTime/endTime,
@@ -118,8 +131,8 @@ export class OpenMeteoWeatherService {
     }
 
     const [weather, marine] = await Promise.all([
-      this.fetchWeather(latitude, longitude, forecastDays),
-      this.fetchMarine(latitude, longitude, forecastDays).catch((err) => {
+      this.fetchWeather(latitude, longitude, days),
+      this.fetchMarine(latitude, longitude, days).catch((err) => {
         // Marine endpoint can return 400 for inland or polar coords; log but
         // continue with weather-only data so we still produce a forecast.
         this.logger.warn(
@@ -279,7 +292,11 @@ export class OpenMeteoWeatherService {
     return {
       location: { latitude, longitude },
       issuedAt: new Date(),
-      fetchedAt: new Date(), // freshness gate uses this
+      // PROVENANCE: stamped at provider-fetch time and written INTO the cached
+      // object; cache hits return it AS-IS (never restamped) so cache age
+      // counts toward the 1h staleness gate. issuedAt stays the model-run
+      // transparency field.
+      fetchedAt: new Date(),
       periods,
       warnings: [], // Open-Meteo does not publish marine warnings.
       waveHeight,

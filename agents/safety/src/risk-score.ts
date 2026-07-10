@@ -10,8 +10,13 @@
 // Two paths to NO-GO:
 //   1) Aggregate score < 50 or any individual category < 30
 //   2) Any "hard fail" condition (wind > vessel limit, piracy on route,
-//      reserves below need, etc.). Hard fails bypass weighted math entirely
-//      so a benign average can never rubber-stamp a clearly dangerous trip.
+//      grounding-risk shallow water, reserves below need, etc.). Hard fails
+//      bypass weighted math entirely so a benign average can never
+//      rubber-stamp a clearly dangerous trip.
+//
+// Marginal-conditions rule: when any category is less than "good" (marginal,
+// poor, or unknown), the overall verdict is capped at CAUTION — GO requires
+// every category to be affirmatively good.
 //
 // Conservatism principles:
 //   - Worst-case for wind/gust/wave; best-case-of-bad for visibility/depth
@@ -82,7 +87,15 @@ export interface RiskInput {
     available: boolean;
   };
   depth: {
+    /** Minimum VERIFIED under-keel clearance along the route, in feet.
+     *  Only set when it comes from verified soundings — never fabricate. */
     minClearanceFt?: number;
+    /** From the safety agent's depthCoverage block (stint 1): sampled points
+     *  that had NO verified sounding (depth_unverified / data_unavailable).
+     *  Any value > 0 means depth safety could not be fully verified. */
+    unverifiedPointsCount?: number;
+    /** Total depth points sampled (depthCoverage.pointsSampled). */
+    pointsSampledCount?: number;
     available: boolean;
   };
   hazards: {
@@ -90,8 +103,25 @@ export interface RiskInput {
     restrictedAreasOnRoute: number;
     iceHazardsOnRoute: number;
     navWarningsCount: number;
+    /** shallow_water / grounding hazards with severity critical/severe/high
+     *  (the same severities the orchestrator's hasCriticalHazards treats as
+     *  critical). Any value > 0 is a HARD FAIL — vessel grounds or violates
+     *  the mandatory 20%/2 ft under-keel clearance. */
+    shallowWaterCriticalCount?: number;
+    /** shallow_water hazards with severity moderate/low — tight but passable
+     *  water. Penalized in the hazards category, not a hard fail. */
+    shallowWaterModerateCount?: number;
     available: boolean;
   };
+  /** SHARED CONTRACT with the orchestrator's plan.fuelWater block:
+   *  fuelHoursPlanned   = bufferedDurationHours * motoringFraction
+   *  fuelHoursAvailable = fuelCapacity / fuelRatePerHour
+   *  waterDaysPlanned   = bufferedDurationHours / 24
+   *  waterDaysAvailable = waterCapacity / waterRatePerDay
+   *  The 30% reserve rule (RESERVE_BUFFER_FRAC): available must be >= 1.3 ×
+   *  planned or it is a HARD FAIL. When the vessel fields don't exist the
+   *  orchestrator omits fuelWater and sets available=false — the category
+   *  stays honestly "unknown" (score 60). */
   reserves: {
     fuelHoursPlanned?: number;
     fuelHoursAvailable?: number;
@@ -118,6 +148,10 @@ const WEIGHTS: Record<RiskCategoryName, number> = {
 const STALE_WEATHER_MIN = 60; // > 1 h = stale (matches existing Helmwise rule)
 const MIN_VIS_HARD_FAIL_NM = 0.5;
 const RESERVE_BUFFER_FRAC = 0.3; // need >=130% of projected use
+// Helmwise mandate: under-keel clearance >= max(20% of draft, 2 ft) — mirrors
+// DepthCalculator's minimumClearancePercent / minimumAbsoluteClearance.
+const MIN_CLEARANCE_FRAC = 0.2;
+const MIN_CLEARANCE_ABS_FT = 2.0;
 const MIN_CREW_FOR_OVERNIGHT = 2;
 const OVERNIGHT_DURATION_HR = 12;
 
@@ -189,6 +223,26 @@ export function computeRiskScore(input: RiskInput): RiskScore {
     );
   }
 
+  // Grounding is a hard fail — a benign weighted average must never
+  // rubber-stamp "CRITICAL: Vessel will ground". Counts are honored even if
+  // the hazard feed later degraded (never suppress a detected hazard).
+  const shallowCritical = input.hazards.shallowWaterCriticalCount ?? 0;
+  if (shallowCritical > 0) {
+    hardFails.push(
+      `${shallowCritical} critical shallow-water (grounding) hazard${shallowCritical === 1 ? "" : "s"} on route — depth below vessel draft or below the mandatory under-keel clearance.`,
+    );
+  }
+  // Negative verified clearance = vessel touches bottom. Hard fail regardless
+  // of hazard-feed availability.
+  if (
+    input.depth.minClearanceFt !== undefined &&
+    input.depth.minClearanceFt < 0
+  ) {
+    hardFails.push(
+      `Verified under-keel clearance ${input.depth.minClearanceFt.toFixed(1)} ft — vessel will ground. DO NOT PROCEED.`,
+    );
+  }
+
   if (input.reserves.available) {
     const fuelOk =
       input.reserves.fuelHoursPlanned === undefined ||
@@ -240,7 +294,12 @@ export function computeRiskScore(input: RiskInput): RiskScore {
     status = "NO-GO";
   } else {
     const anyPoor = breakdown.some((b) => b.score < 30);
-    const anyMarginal = breakdown.some((b) => b.score < 40);
+    // Marginal-conditions rule: GO requires every category to be
+    // affirmatively "good". Any marginal / poor / unknown category (e.g.
+    // gusts at 90% of the vessel wind limit, unverified depth) caps the
+    // verdict at CAUTION — a high average never asserts safety a category
+    // can't back up.
+    const anyMarginal = breakdown.some((b) => b.status !== "good");
     if (aggregate < 50 || anyPoor) status = "NO-GO";
     else if (aggregate < 75 || anyMarginal) status = "CAUTION";
     else status = "GO";
@@ -364,6 +423,21 @@ function scoreDepth(
 ): RiskCategoryScore {
   const contributors: string[] = [];
 
+  // A critical/severe shallow_water hazard (grounding or sub-minimum
+  // clearance) dominates everything else in this category — the main scorer
+  // already registered the hard fail; the breakdown must show why.
+  if ((input.hazards.shallowWaterCriticalCount ?? 0) > 0) {
+    return {
+      category: "depth",
+      weight: WEIGHTS.depth,
+      score: 10,
+      status: "poor",
+      contributors: [
+        "Critical shallow-water (grounding) hazard detected on route — do not proceed on this route/tide.",
+      ],
+    };
+  }
+
   if (!input.depth.available) {
     dataMissing.push("depth/tidal");
     return {
@@ -375,8 +449,27 @@ function scoreDepth(
     };
   }
 
+  const unverified = input.depth.unverifiedPointsCount ?? 0;
+  const sampled = input.depth.pointsSampledCount;
+  const unverifiedNote =
+    unverified > 0
+      ? `${unverified}${sampled ? ` of ${sampled}` : ""} sampled point(s) have no verified sounding — verify depths on official charts before departure.`
+      : null;
+
   const clearance = input.depth.minClearanceFt;
   if (clearance === undefined) {
+    if (unverifiedNote) {
+      // Stint-1 depth_unverified world: soundings could not be verified.
+      // Honest answer is "unknown" — never a good score, always CAUTION.
+      dataMissing.push("verified depth soundings");
+      return {
+        category: "depth",
+        weight: WEIGHTS.depth,
+        score: 50,
+        status: "unknown",
+        contributors: [`Depth unverified along route: ${unverifiedNote}`],
+      };
+    }
     return {
       category: "depth",
       weight: WEIGHTS.depth,
@@ -387,12 +480,17 @@ function scoreDepth(
   }
 
   const draft = input.vessel.draftFt ?? 5;
-  // Helmwise mandate: 20% clearance under keel minimum.
-  const requiredClearance = draft * 0.2;
+  // Helmwise mandate: under-keel clearance >= max(20% of draft, 2 ft) —
+  // same rule as DepthCalculator.
+  const requiredClearance = Math.max(
+    draft * MIN_CLEARANCE_FRAC,
+    MIN_CLEARANCE_ABS_FT,
+  );
   if (clearance < requiredClearance) {
     contributors.push(
-      `Minimum clearance ${clearance.toFixed(1)} ft below required ${requiredClearance.toFixed(1)} ft (20% of draft).`,
+      `Minimum clearance ${clearance.toFixed(1)} ft below required ${requiredClearance.toFixed(1)} ft (greater of 20% of draft or ${MIN_CLEARANCE_ABS_FT.toFixed(0)} ft).`,
     );
+    if (unverifiedNote) contributors.push(unverifiedNote);
     return {
       category: "depth",
       weight: WEIGHTS.depth,
@@ -404,6 +502,22 @@ function scoreDepth(
   if (clearance < requiredClearance * 2) {
     contributors.push(
       `Clearance ${clearance.toFixed(1)} ft is tight (less than 2× required).`,
+    );
+    if (unverifiedNote) contributors.push(unverifiedNote);
+    return {
+      category: "depth",
+      weight: WEIGHTS.depth,
+      score: 60,
+      status: "marginal",
+      contributors,
+    };
+  }
+  if (unverifiedNote) {
+    // Verified points look comfortable, but coverage has gaps — a partially
+    // verified route can never score "good".
+    dataMissing.push("verified depth soundings");
+    contributors.push(
+      `Verified clearance ${clearance.toFixed(1)} ft is comfortable, but coverage is incomplete: ${unverifiedNote}`,
     );
     return {
       category: "depth",
@@ -444,6 +558,23 @@ function scoreHazards(
   if (input.hazards.activePiracyOnRoute) {
     score -= 80;
     contributors.push("Active piracy zone on route.");
+  }
+  // Grounding-type hazards weight as severely as piracy — a critical
+  // shallow_water hazard means the vessel grounds or violates the mandatory
+  // under-keel clearance (also a hard fail; see computeRiskScore).
+  const swCritical = input.hazards.shallowWaterCriticalCount ?? 0;
+  if (swCritical > 0) {
+    score -= 80;
+    contributors.push(
+      `${swCritical} critical shallow-water (grounding) hazard${swCritical === 1 ? "" : "s"} on route.`,
+    );
+  }
+  const swModerate = input.hazards.shallowWaterModerateCount ?? 0;
+  if (swModerate > 0) {
+    score -= 15 * Math.min(3, swModerate);
+    contributors.push(
+      `${swModerate} shallow-water caution${swModerate === 1 ? "" : "s"} on route — monitor depth closely.`,
+    );
   }
   if (input.hazards.restrictedAreasOnRoute > 0) {
     score -= 15 * Math.min(3, input.hazards.restrictedAreasOnRoute);

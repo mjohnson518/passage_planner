@@ -11,8 +11,9 @@ import { Button } from "../ui/button";
 import { Card, CardContent } from "../ui/card";
 import { cn } from "../../lib/utils";
 import type {
-  CandidateResult,
+  CandidateResultOk,
   CompareResponse,
+  PassagePlanningResponse,
 } from "../../../lib/services/passagePlanningService";
 
 interface DepartureComparisonCardsProps {
@@ -56,25 +57,44 @@ function formatTime(iso: string): string {
   });
 }
 
-function formatEta(plan: CandidateResult): string {
-  if (plan.status !== "ok") return "—";
-  // estimatedTime is the typed field on PassagePlanningResponse.summary;
-  // estimatedArrival is a sibling we attach server-side at plan assembly
-  // time. Either is acceptable as the ETA display.
-  const summary = plan.plan.summary as
-    | undefined
-    | (typeof plan.plan.summary & { estimatedArrival?: string });
-  const iso = summary?.estimatedArrival ?? summary?.estimatedTime;
-  if (!iso) return "—";
-  try {
-    return new Date(iso as string).toLocaleString(undefined, {
-      weekday: "short",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  } catch {
-    return String(iso);
+type RiskScore = NonNullable<PassagePlanningResponse["riskScore"]>;
+
+/**
+ * Composite risk score for an OK candidate. Prefer the mapped
+ * `analysis.riskScore` (the shape everything else on the card reads) so this
+ * heals automatically when the backend forwards it — today the compare
+ * endpoint's mapper drops riskScore, so fall back to the raw plan's verbatim
+ * riskScore block (shape-identical: it is attached unmapped in both places).
+ * Never silently lose the risk display — it drives the GO/CAUTION/NO-GO
+ * badge on each card.
+ */
+function riskScoreOf(c: CandidateResultOk): RiskScore | undefined {
+  if (c.analysis?.riskScore) return c.analysis.riskScore;
+  const raw = c.plan as { riskScore?: RiskScore } | null | undefined;
+  return raw?.riskScore ?? undefined;
+}
+
+/**
+ * ETA derived from the mapped analysis: candidate departure instant plus
+ * estimated duration. The mapped `summary.estimatedTime` is a duration
+ * string ("15h 30m"), not an arrival instant — compute, never parse it.
+ */
+function formatEta(c: CandidateResultOk): string {
+  const hours = c.analysis?.route?.estimatedDurationHours;
+  const departureMs = new Date(c.departureTime).getTime();
+  if (
+    typeof hours !== "number" ||
+    !Number.isFinite(hours) ||
+    hours <= 0 ||
+    !Number.isFinite(departureMs)
+  ) {
+    return "—";
   }
+  return new Date(departureMs + hours * 3_600_000).toLocaleString(undefined, {
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 export function DepartureComparisonCards({
@@ -136,11 +156,17 @@ export function DepartureComparisonCards({
               );
             }
 
-            const risk = c.plan.riskScore;
-            const status = risk?.status ?? "CAUTION";
+            // Render exclusively from the mapped `analysis` shape (plus the
+            // documented riskScore fallback) — the raw `plan` is unknown and
+            // must never be rendered.
+            const risk = riskScoreOf(c);
+            // Without a risk score, fall back to the mapped safety decision;
+            // absent both, show CAUTION (conservative — never default to GO).
+            const status =
+              risk?.status ?? c.analysis?.summary?.safetyDecision ?? "CAUTION";
             const meta = STATUS_META[status];
-            const distance = c.plan.summary?.totalDistance ?? "—";
-            const warnings = (c.plan.summary?.warnings ?? []).slice(0, 2);
+            const distance = c.analysis?.summary?.totalDistance ?? "—";
+            const warnings = (c.analysis?.summary?.warnings ?? []).slice(0, 2);
 
             return (
               <div

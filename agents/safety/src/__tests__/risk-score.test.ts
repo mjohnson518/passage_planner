@@ -226,6 +226,160 @@ describe("computeRiskScore", () => {
     });
   });
 
+  describe("marginal-conditions rule", () => {
+    it("gusts at 90% of vessel limit return CAUTION, never GO", () => {
+      const i = baseInput();
+      i.weather.maxGustKt = 27; // 90% of 30 kt limit → weather marginal
+      const r = computeRiskScore(i);
+      expect(r.status).toBe("CAUTION");
+    });
+
+    it("any non-good category caps the verdict at CAUTION even with a high aggregate", () => {
+      const i = baseInput();
+      i.depth.available = false; // depth → unknown(50); everything else good
+      const r = computeRiskScore(i);
+      expect(r.score).toBeGreaterThanOrEqual(75); // aggregate alone would be GO
+      expect(r.status).toBe("CAUTION");
+    });
+  });
+
+  describe("shallow-water / grounding verdict integrity", () => {
+    it("critical shallow_water hazard is a hard fail → NO-GO", () => {
+      const i = baseInput();
+      i.hazards.shallowWaterCriticalCount = 1;
+      const r = computeRiskScore(i);
+      expect(r.status).toBe("NO-GO");
+      expect(r.hardFails.some((m) => /shallow-water|ground/i.test(m))).toBe(
+        true,
+      );
+    });
+
+    it("critical shallow_water drives both depth and hazards categories down", () => {
+      const i = baseInput();
+      i.hazards.shallowWaterCriticalCount = 2;
+      const r = computeRiskScore(i);
+      const depth = r.breakdown.find((b) => b.category === "depth")!;
+      const hazards = r.breakdown.find((b) => b.category === "hazards")!;
+      expect(depth.status).toBe("poor");
+      expect(hazards.score).toBeLessThanOrEqual(20);
+      expect(hazards.contributors.some((c) => /shallow-water/i.test(c))).toBe(
+        true,
+      );
+    });
+
+    it("critical shallow_water forces NO-GO even when the hazard feed later degraded", () => {
+      const i = baseInput();
+      i.hazards.available = false;
+      i.hazards.shallowWaterCriticalCount = 1;
+      const r = computeRiskScore(i);
+      expect(r.status).toBe("NO-GO");
+    });
+
+    it("moderate shallow_water penalizes the hazards category without a hard fail", () => {
+      const i = baseInput();
+      i.hazards.shallowWaterModerateCount = 2;
+      const r = computeRiskScore(i);
+      expect(r.hardFails).toHaveLength(0);
+      const hazards = r.breakdown.find((b) => b.category === "hazards")!;
+      expect(hazards.score).toBeLessThan(100);
+      expect(hazards.contributors.some((c) => /shallow-water/i.test(c))).toBe(
+        true,
+      );
+    });
+
+    it("negative verified clearance (vessel grounds) is a hard fail → NO-GO", () => {
+      const i = baseInput();
+      i.depth.minClearanceFt = -0.5;
+      const r = computeRiskScore(i);
+      expect(r.status).toBe("NO-GO");
+      expect(r.hardFails.some((m) => /ground/i.test(m))).toBe(true);
+    });
+  });
+
+  describe("depth honesty (three input states)", () => {
+    it("verified clearance below the 2 ft absolute floor scores poor → NO-GO", () => {
+      const i = baseInput();
+      // draft 5 ft: 20% = 1 ft, but the absolute floor is 2 ft.
+      i.depth.minClearanceFt = 1.5;
+      const r = computeRiskScore(i);
+      const depth = r.breakdown.find((b) => b.category === "depth")!;
+      expect(depth.status).toBe("poor");
+      expect(r.status).toBe("NO-GO");
+    });
+
+    it("explicit unverified depth → unknown category, CAUTION, chart disclaimer", () => {
+      const i = baseInput();
+      i.depth.minClearanceFt = undefined;
+      i.depth.unverifiedPointsCount = 3;
+      i.depth.pointsSampledCount = 8;
+      const r = computeRiskScore(i);
+      const depth = r.breakdown.find((b) => b.category === "depth")!;
+      expect(depth.status).toBe("unknown");
+      expect(depth.score).toBeLessThanOrEqual(50);
+      expect(depth.contributors.some((c) => /official charts/i.test(c))).toBe(
+        true,
+      );
+      expect(r.dataMissing).toContain("verified depth soundings");
+      expect(r.status).toBe("CAUTION");
+    });
+
+    it("comfortable verified clearance with unverified gaps can never score good", () => {
+      const i = baseInput();
+      i.depth.minClearanceFt = 12; // comfortable on its own
+      i.depth.unverifiedPointsCount = 1;
+      i.depth.pointsSampledCount = 8;
+      const r = computeRiskScore(i);
+      const depth = r.breakdown.find((b) => b.category === "depth")!;
+      expect(depth.status).not.toBe("good");
+      expect(depth.contributors.some((c) => /official charts/i.test(c))).toBe(
+        true,
+      );
+      expect(r.status).not.toBe("GO");
+    });
+
+    it("fully verified comfortable clearance still scores good → GO", () => {
+      const i = baseInput();
+      i.depth.unverifiedPointsCount = 0;
+      i.depth.pointsSampledCount = 8;
+      const r = computeRiskScore(i);
+      const depth = r.breakdown.find((b) => b.category === "depth")!;
+      expect(depth.status).toBe("good");
+      expect(r.status).toBe("GO");
+    });
+  });
+
+  describe("reserves contract (plan.fuelWater)", () => {
+    it("shortfall against the 130% rule on contract fields → NO-GO hard fail", () => {
+      const i = baseInput();
+      // Motoring model: 12 h buffered × 0.3 motoringFraction = 3.6 h planned.
+      i.reserves.fuelHoursPlanned = 3.6;
+      i.reserves.fuelHoursAvailable = 4; // < 3.6 × 1.3 = 4.68
+      const r = computeRiskScore(i);
+      expect(r.status).toBe("NO-GO");
+      expect(r.hardFails.some((m) => /[Ff]uel/.test(m))).toBe(true);
+    });
+
+    it("exactly 130% of planned use is NOT a hard fail", () => {
+      const i = baseInput();
+      i.reserves.fuelHoursPlanned = 10;
+      i.reserves.fuelHoursAvailable = 13; // exactly 130%
+      i.reserves.waterDaysPlanned = 2;
+      i.reserves.waterDaysAvailable = 2.6; // exactly 130%
+      const r = computeRiskScore(i);
+      expect(r.hardFails).toHaveLength(0);
+    });
+
+    it("reserves not entered stays neutral unknown (score 60), not a failure", () => {
+      const i = baseInput();
+      i.reserves = { available: false };
+      const r = computeRiskScore(i);
+      const res = r.breakdown.find((b) => b.category === "reserves")!;
+      expect(res.score).toBe(60);
+      expect(res.status).toBe("unknown");
+      expect(r.hardFails).toHaveLength(0);
+    });
+  });
+
   describe("category bounds", () => {
     it("each category score is in [0, 100]", () => {
       const r = computeRiskScore(baseInput());

@@ -118,7 +118,17 @@ export class WeatherAgent extends BaseAgent {
               properties: {
                 latitude: { type: "number", minimum: -90, maximum: 90 },
                 longitude: { type: "number", minimum: -180, maximum: 180 },
-                days: { type: "number", minimum: 1, maximum: 10, default: 7 },
+                days: {
+                  type: "number",
+                  minimum: 1,
+                  maximum: 16,
+                  default: 7,
+                  description:
+                    "Forecast horizon in days. Open-Meteo serves up to 16 days " +
+                    "(wave models end near day 10); NOAA self-caps at ~7 days " +
+                    "(NWS publishes ~14 half-day periods). Requesting more than " +
+                    "a provider covers returns that provider's full horizon.",
+                },
               },
               required: ["latitude", "longitude"],
             },
@@ -131,6 +141,15 @@ export class WeatherAgent extends BaseAgent {
               properties: {
                 latitude: { type: "number" },
                 longitude: { type: "number" },
+                days: {
+                  type: "number",
+                  minimum: 1,
+                  maximum: 16,
+                  default: 3,
+                  description:
+                    "Forecast horizon in days to evaluate safety over. " +
+                    "Same provider caps as get_marine_weather (NOAA ~7d, Open-Meteo 16d).",
+                },
                 maxWindSpeed: {
                   type: "number",
                   description: "Maximum safe wind speed in knots",
@@ -296,17 +315,33 @@ export class WeatherAgent extends BaseAgent {
       assertWeatherFresh(forecast.fetchedAt ?? forecast.issuedAt);
       this.warnIfModelStale(forecast);
 
+      // PROVENANCE: expose fetchedAt (when the provider was actually called —
+      // preserved as-is across cache hits so cache age counts toward the 1h
+      // staleness gate) and issuedAt (model-run time, transparency only) in a
+      // top-level metadata block so the orchestrator can gate on fetch age
+      // without digging through the content array. Fall back to issuedAt when
+      // fetchedAt is missing — issuedAt is always older, so the fallback errs
+      // toward rejecting, never accepting, borderline-stale data.
+      const fetchedAtIso = new Date(
+        forecast.fetchedAt ?? forecast.issuedAt,
+      ).toISOString();
+
       return {
         content: [
           {
             type: "text",
-            text: this.formatWeatherSummary(forecast),
+            text: this.formatWeatherSummary(forecast, days),
           },
           {
             type: "data",
             data: forecast,
           },
         ],
+        metadata: {
+          fetchedAt: fetchedAtIso,
+          issuedAt: new Date(forecast.issuedAt).toISOString(),
+          requestedDays: days,
+        },
       };
     } catch (error) {
       const mcpError = toMCPError(error);
@@ -336,6 +371,10 @@ export class WeatherAgent extends BaseAgent {
     const {
       latitude,
       longitude,
+      // Horizon over which the safety verdict is computed. Callers planning a
+      // passage that arrives beyond 3 days MUST pass the full horizon — a
+      // verdict over a shorter window silently ignores arrival-day weather.
+      days = 3,
       maxWindSpeed = 25,
       maxWaveHeight = 2,
       minVisibility = 5,
@@ -345,7 +384,7 @@ export class WeatherAgent extends BaseAgent {
       const forecast = await this.weatherService.getMarineForecast(
         latitude,
         longitude,
-        3,
+        days,
       );
       // SAFETY: same freshness gate as get_marine_weather — a safety verdict
       // must never be computed from stale data.
@@ -463,7 +502,7 @@ export class WeatherAgent extends BaseAgent {
     }
   }
 
-  private formatWeatherSummary(forecast: any): string {
+  private formatWeatherSummary(forecast: any, days: number = 7): string {
     const lines = [
       `🌊 Marine Weather Forecast for ${forecast.location.name || `${forecast.location.latitude.toFixed(2)}°, ${forecast.location.longitude.toFixed(2)}°`}`,
       `Issued: ${forecast.issuedAt.toLocaleString()}`,
@@ -479,13 +518,45 @@ export class WeatherAgent extends BaseAgent {
     }
 
     lines.push("**Forecast:**");
-    forecast.periods.slice(0, 6).forEach((period: any) => {
+    // SAFETY: cover the FULL requested horizon, not a fixed period count.
+    // The old `slice(0, 6)` truncated the text to 3 days for NOAA (half-day
+    // periods) and to SIX HOURS for Open-Meteo (hourly periods) — a passage
+    // departing in 48h had no arrival-day forecast in the summary at all.
+    // Period cadence varies by provider, so filter by TIME, then thin evenly
+    // to ~2 entries/day so hourly providers don't flood the text. Sampling
+    // only affects this human-readable summary — the complete series ships
+    // in the structured data block and drives every safety check.
+    const horizonEndMs = Date.now() + days * 24 * 60 * 60 * 1000;
+    const periodsInHorizon = (forecast.periods || []).filter(
+      (p: any) => new Date(p.startTime).getTime() <= horizonEndMs,
+    );
+    const maxEntries = days * 2 + 1; // +1 absorbs a partial first period
+    const step = Math.max(1, Math.ceil(periodsInHorizon.length / maxEntries));
+    const lastIdx = periodsInHorizon.length - 1;
+    periodsInHorizon.forEach((period: any, i: number) => {
+      // Always include the final in-horizon period so the summary visibly
+      // reaches the arrival day even when sampling.
+      if (i % step !== 0 && i !== lastIdx) return;
+      const start = new Date(period.startTime);
       lines.push(
-        `${period.startTime.toLocaleDateString()} ${period.isDaytime ? "☀️" : "🌙"}: ${period.shortForecast}`,
+        `${start.toLocaleDateString()} ${period.isDaytime ? "☀️" : "🌙"}: ${period.shortForecast}`,
       );
       lines.push(`  Wind: ${period.windSpeed} ${period.windDirection}`);
       lines.push(`  Temp: ${period.temperature}°${period.temperatureUnit}`);
     });
+
+    // Transparency: say when the available forecast ends short of the
+    // requested horizon (e.g. NOAA self-caps at ~7 days) rather than letting
+    // the reader assume silent coverage.
+    if (periodsInHorizon.length > 0) {
+      const last = periodsInHorizon[lastIdx];
+      const lastEndMs = new Date(last.endTime ?? last.startTime).getTime();
+      if (Number.isFinite(lastEndMs) && lastEndMs < horizonEndMs) {
+        lines.push(
+          `Note: forecast coverage ends ${new Date(lastEndMs).toLocaleString()} — short of the requested ${days}-day horizon. Conditions beyond are UNKNOWN, not calm.`,
+        );
+      }
+    }
 
     return lines.join("\n");
   }
@@ -574,9 +645,7 @@ export class WeatherAgent extends BaseAgent {
     const wavesInWindow = (forecast.waveHeight || []).filter((w: any) =>
       inWindow(w.time),
     );
-    if (
-      wavesInWindow.some((w: any) => w.height > preferences.maxWaveHeight)
-    ) {
+    if (wavesInWindow.some((w: any) => w.height > preferences.maxWaveHeight)) {
       return false;
     }
 

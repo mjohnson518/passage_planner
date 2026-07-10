@@ -68,6 +68,14 @@ export class GlobalWeatherService {
     this.logger = logger;
   }
 
+  /**
+   * `days` is forwarded verbatim to whichever provider answers:
+   * - NOAA self-caps at ~7 days (NWS publishes ~14 half-day periods).
+   * - Open-Meteo serves up to 16 days (clamped there; wave models end ~day 10).
+   * Callers ask for the horizon they need (lead time + passage duration);
+   * a provider that covers less returns its full available horizon rather
+   * than erroring.
+   */
   async getMarineForecast(
     latitude: number,
     longitude: number,
@@ -141,6 +149,14 @@ export class GlobalWeatherService {
     const existing = forecast.dataWarnings ?? [];
     return {
       ...forecast,
+      // PROVENANCE: carry fetchedAt through UNCHANGED. It is stamped by the
+      // provider at actual-fetch time and preserved on cache hits, so cache
+      // age counts toward the 1h staleness gate. Never re-stamp it here — a
+      // fresh timestamp on old data would defeat the gate. If a provider
+      // failed to stamp it, leave it undefined: the agent then falls back to
+      // issuedAt, which is older and therefore fails safe.
+      fetchedAt: forecast.fetchedAt,
+      issuedAt: forecast.issuedAt,
       dataWarnings: [...existing, `Source: ${provider}`],
     };
   }

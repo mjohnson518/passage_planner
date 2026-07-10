@@ -30,7 +30,10 @@ jest.mock("axios", () => ({
   },
 }));
 
-import { OpenMeteoWeatherService } from "../OpenMeteoWeatherService";
+import {
+  OpenMeteoWeatherService,
+  clampOpenMeteoForecastDays,
+} from "../OpenMeteoWeatherService";
 
 const logger = pino({ level: "silent" });
 
@@ -168,5 +171,122 @@ describe("OpenMeteoWeatherService — wave finite-gating", () => {
         /marine wave data unavailable/.test(w),
       ),
     ).toBe(true);
+  });
+});
+
+describe("OpenMeteoWeatherService — forecast horizon (days) forwarding", () => {
+  let service: OpenMeteoWeatherService;
+
+  beforeEach(() => {
+    mockGet.mockReset();
+    cacheStub.get.mockResolvedValue(null);
+    service = new OpenMeteoWeatherService(cacheStub, logger);
+  });
+
+  it("forwards days=4 as forecast_days=4 to BOTH the weather and marine endpoints", async () => {
+    // Pins the Boston→Portland smoke failure: a +48h departure with ~20h
+    // passage needs a 4-day horizon; the provider request must carry it.
+    mockEndpoints(weatherResponse(96), marineResponse(96, 96));
+
+    await service.getMarineForecast(42.36, -71.06, 4);
+
+    const calls = mockGet.mock.calls as Array<[unknown, { params?: any }]>;
+    expect(calls).toHaveLength(2);
+    const marineCall = calls.find(([url]) => String(url).includes("marine"));
+    const weatherCall = calls.find(([url]) => !String(url).includes("marine"));
+    expect(marineCall?.[1]?.params?.forecast_days).toBe(4);
+    expect(weatherCall?.[1]?.params?.forecast_days).toBe(4);
+  });
+
+  it("clamps an over-horizon request to Open-Meteo's 16-day API maximum on the wire", async () => {
+    mockEndpoints(weatherResponse(24), marineResponse(24, 24));
+
+    await service.getMarineForecast(42.36, -71.06, 20);
+
+    const calls = mockGet.mock.calls as Array<[unknown, { params?: any }]>;
+    for (const [, cfg] of calls) {
+      expect(cfg?.params?.forecast_days).toBe(16);
+    }
+  });
+
+  describe("clampOpenMeteoForecastDays", () => {
+    it("passes in-range integer horizons through unchanged", () => {
+      expect(clampOpenMeteoForecastDays(4)).toBe(4);
+      expect(clampOpenMeteoForecastDays(1)).toBe(1);
+      expect(clampOpenMeteoForecastDays(16)).toBe(16);
+    });
+
+    it("rounds fractional horizons UP — shortening coverage is the unsafe direction", () => {
+      expect(clampOpenMeteoForecastDays(3.2)).toBe(4);
+    });
+
+    it("clamps out-of-range values into the API's 1..16 window", () => {
+      expect(clampOpenMeteoForecastDays(0)).toBe(1);
+      expect(clampOpenMeteoForecastDays(-5)).toBe(1);
+      expect(clampOpenMeteoForecastDays(17)).toBe(16);
+      expect(clampOpenMeteoForecastDays(100)).toBe(16);
+    });
+
+    it("falls back to the 7-day default for non-finite input", () => {
+      expect(clampOpenMeteoForecastDays(NaN)).toBe(7);
+      expect(clampOpenMeteoForecastDays(Infinity)).toBe(7);
+    });
+  });
+});
+
+describe("OpenMeteoWeatherService — fetchedAt provenance", () => {
+  let service: OpenMeteoWeatherService;
+
+  beforeEach(() => {
+    mockGet.mockReset();
+    cacheStub.get.mockResolvedValue(null);
+    cacheStub.set.mockClear();
+    service = new OpenMeteoWeatherService(cacheStub, logger);
+  });
+
+  it("stamps fetchedAt at provider-fetch time on a fresh fetch (and caches it)", async () => {
+    mockEndpoints(weatherResponse(24), marineResponse(24, 24));
+
+    const before = Date.now();
+    const forecast = await service.getMarineForecast(40.5, -70.5, 2);
+    const after = Date.now();
+
+    expect(forecast.fetchedAt).toBeInstanceOf(Date);
+    expect(forecast.fetchedAt!.getTime()).toBeGreaterThanOrEqual(before);
+    expect(forecast.fetchedAt!.getTime()).toBeLessThanOrEqual(after);
+    // issuedAt remains a separate (model-run) transparency field.
+    expect(forecast.issuedAt).toBeInstanceOf(Date);
+
+    // The fetch-time stamp is written INTO the cached object, so later cache
+    // hits age against the ORIGINAL fetch — that is the point of the gate.
+    const cachedValue = (cacheStub.set.mock.calls[0] ?? [])[1];
+    expect(cachedValue?.fetchedAt).toBe(forecast.fetchedAt);
+  });
+
+  it("returns the ORIGINAL fetchedAt on a cache hit — cache age counts toward staleness", async () => {
+    const originalFetchedAt = new Date(Date.now() - 45 * 60_000).toISOString();
+    const originalIssuedAt = new Date(Date.now() - 2 * 3600_000).toISOString();
+    // Simulate a JSON round-trip through Redis: Dates become ISO strings.
+    cacheStub.get.mockResolvedValue({
+      location: { latitude: 40.6, longitude: -70.6 },
+      issuedAt: originalIssuedAt,
+      fetchedAt: originalFetchedAt,
+      periods: [],
+      warnings: [],
+      waveHeight: [],
+      windData: [],
+      visibility: [],
+    });
+
+    const forecast = await service.getMarineForecast(40.6, -70.6, 4);
+
+    // No provider call happened…
+    expect(mockGet).not.toHaveBeenCalled();
+    // …and fetchedAt was NOT restamped: it is the original fetch time,
+    // rehydrated to a real Date.
+    expect(forecast.fetchedAt).toBeInstanceOf(Date);
+    expect(forecast.fetchedAt!.toISOString()).toBe(originalFetchedAt);
+    // issuedAt (model-run time) is likewise untouched.
+    expect(forecast.issuedAt.toISOString()).toBe(originalIssuedAt);
   });
 });

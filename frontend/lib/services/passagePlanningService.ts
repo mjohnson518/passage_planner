@@ -411,10 +411,14 @@ export async function planPassage(
 export interface CandidateResultOk {
   departureTime: string;
   status: "ok";
-  /** RAW internal orchestrator plan — NOT the /analyze response shape. The
-   *  results renderer must never receive this; it only overlaps the analyze
-   *  shape on a few summary fields (used by the comparison cards). */
-  plan: PassagePlanningResponse;
+  /** RAW internal orchestrator plan — NOT the /analyze response shape, and
+   *  deliberately typed `unknown` so nothing renders fields from it. It only
+   *  overlaps the analyze shape incidentally. Sole sanctioned exception: the
+   *  comparison cards narrowly read `riskScore` from it as a fallback,
+   *  because the backend compare endpoint does not yet forward riskScore
+   *  onto `analysis` (the /analyze endpoint attaches it after mapping; the
+   *  compare mapper drops it). */
+  plan: unknown;
   /** The candidate mapped through the same shape POST
    *  /api/passage-planning/analyze returns (backend
    *  `mapPlanToAnalyzeResponse`) — use THIS for the main results view. */

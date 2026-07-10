@@ -70,6 +70,10 @@ import {
   dedupeWarnings,
   selectForecastPeriod,
   validateDepartureSemantics,
+  computeFuelWater,
+  extractVerifiedMinClearanceFt,
+  countShallowWaterHazards,
+  applyRiskCoherenceBackstop,
 } from "./services/planning-helpers";
 import * as crypto from "crypto";
 import { WebSocketServer, WebSocket } from "ws";
@@ -1050,47 +1054,6 @@ export class SimpleOrchestrator {
         request.departure.time || Date.now(),
       );
 
-      // SAFETY CRITICAL: Enforce 30% fuel/water reserves (CLAUDE.md non-negotiable)
-      const reserveWarnings: string[] = [];
-      const vessel = request.vessel;
-      if (vessel) {
-        const routeDistanceNm: number = routeData?.totalDistance || 0;
-        const durationHours: number = routeData?.estimatedDuration || 0;
-
-        if (
-          vessel.fuelCapacity &&
-          vessel.fuelRatePerHour &&
-          durationHours > 0
-        ) {
-          const estimatedFuelUse = vessel.fuelRatePerHour * durationHours;
-          const requiredFuel = estimatedFuelUse * FUEL_WATER_RESERVE_FACTOR;
-          if (vessel.fuelCapacity < requiredFuel) {
-            reserveWarnings.push(
-              `🔴 CRITICAL: Insufficient fuel for this passage with required 30% reserve. ` +
-                `Estimated use: ${estimatedFuelUse.toFixed(0)}L, Required with reserve: ${requiredFuel.toFixed(0)}L, ` +
-                `Vessel capacity: ${vessel.fuelCapacity}L. DO NOT depart without additional fuel.`,
-            );
-          }
-        }
-
-        if (
-          vessel.waterCapacity &&
-          vessel.waterRatePerDay &&
-          durationHours > 0
-        ) {
-          const estimatedWaterUse =
-            vessel.waterRatePerDay * (durationHours / 24);
-          const requiredWater = estimatedWaterUse * FUEL_WATER_RESERVE_FACTOR;
-          if (vessel.waterCapacity < requiredWater) {
-            reserveWarnings.push(
-              `🔴 CRITICAL: Insufficient water for this passage with required 30% reserve. ` +
-                `Estimated use: ${estimatedWaterUse.toFixed(0)}L, Required with reserve: ${requiredWater.toFixed(0)}L, ` +
-                `Vessel capacity: ${vessel.waterCapacity}L. DO NOT depart without additional water.`,
-            );
-          }
-        }
-      }
-
       // Apply 20% weather delay buffer to ALL routes (CLAUDE.md non-negotiable margin).
       // The 20% buffer MUST reach the headline summary ETA in every case. The
       // tidal-adjusted duration derives from the DIRECT route only, so the
@@ -1109,6 +1072,28 @@ export class SimpleOrchestrator {
         directBufferedDuration,
         weatherRouteBufferedDuration,
       );
+
+      // SAFETY CRITICAL (P0.4): Enforce 30% fuel/water reserves (CLAUDE.md
+      // non-negotiable) against the plan's own WORST-CASE ETA — the same
+      // bufferedDuration that summary.estimatedDuration reports, never the
+      // raw route estimate. The fuel model uses an explicit motoring
+      // fraction (sailboats ~30% engine time by default, overridable via
+      // vessel.motoringFraction; non-sail vessels 100%) instead of the old
+      // "motor the whole raw duration" assumption. The resulting
+      // plan.fuelWater block is the SHARED CONTRACT the risk score's
+      // reserves category consumes; when tankage fields are absent the block
+      // is omitted and the category stays honestly "unknown".
+      const { fuelWater, warnings: reserveWarnings } = computeFuelWater(
+        request.vessel,
+        bufferedDuration,
+        FUEL_WATER_RESERVE_FACTOR,
+      );
+      if (fuelWater) {
+        logger.info(
+          { planningId, fuelWater },
+          "Fuel/water reserve model computed",
+        );
+      }
 
       const watchSchedule = this.generateWatchSchedule(
         crewSize,
@@ -1215,6 +1200,9 @@ export class SimpleOrchestrator {
         // Real-time buoy observations (when available)
         buoyData:
           buoyData?.content?.find((c: any) => c.type === "data")?.data || null,
+        // P0.4 — fuel/water reserve model (SHARED CONTRACT consumed by the
+        // risk score's reserves category). null when tankage fields absent.
+        fuelWater,
         // Watch schedule for crew management
         watchSchedule,
         // Weather-optimized route (isochrone algorithm)
@@ -1306,6 +1294,25 @@ export class SimpleOrchestrator {
           this.agents["safety"] as SafetyAgent
         ).computeRiskScore(riskInput);
         if (riskScore) {
+          // Provenance: which timestamp the score's weather age was computed
+          // from. 'issuedAt' means the fetch time was unavailable and the
+          // (older) model-issuance time was used — the fail-safe direction.
+          (riskScore as any).weatherAgeBasis = riskInput.weatherAgeBasis;
+          // Invariant 3 (coherence backstop): a GO verdict must never ship
+          // alongside a CRITICAL "DO NOT depart/PROCEED" warning. True
+          // hard-fails live in risk-score.ts — this net catches warning
+          // sources the score doesn't model yet. Logged so each firing can
+          // be traced back and eliminated at the source.
+          const downgradeCauses = applyRiskCoherenceBackstop(
+            riskScore,
+            passagePlan.summary.warnings,
+          );
+          if (downgradeCauses) {
+            logger.warn(
+              { planningId, downgradeCauses },
+              "Risk-score coherence backstop fired — GO downgraded to CAUTION",
+            );
+          }
           (passagePlan as any).riskScore = riskScore;
         }
       } catch (err) {
@@ -1532,34 +1539,64 @@ export class SimpleOrchestrator {
       if (dataContent?.data) forecast = dataContent.data;
     }
 
-    // Check issuedAt from the forecast object
-    const issuedAt = forecast?.issuedAt
-      ? new Date(forecast.issuedAt)
-      : forecast?.metadata?.issuedAt
-        ? new Date(forecast.metadata.issuedAt)
-        : null;
+    // Freshness has two distinct clocks (plan §1.5):
+    //  - fetchedAt: when WE last obtained the data from the provider. This is
+    //    the REJECTION clock — data fetched >1h ago is stale cache.
+    //  - issuedAt: when the provider's MODEL RUN was published. NOAA reissues
+    //    every few hours, so a freshly-fetched 3h-old model run is normal —
+    //    surfaced as transparency, never as rejection.
+    const parseTime = (v: any): Date | null => {
+      if (!v) return null;
+      const d = new Date(v);
+      return Number.isFinite(d.getTime()) ? d : null;
+    };
+    const fetchedAt =
+      parseTime(forecast?.fetchedAt) ??
+      parseTime(forecast?.metadata?.fetchedAt) ??
+      parseTime(weatherData?.metadata?.fetchedAt);
+    const issuedAt =
+      parseTime(forecast?.issuedAt) ??
+      parseTime(forecast?.metadata?.issuedAt) ??
+      parseTime(weatherData?.metadata?.issuedAt);
+    // Missing fetchedAt falls back to the (older) model-issuance clock, which
+    // errs toward rejection — never toward accepting unverifiable data.
+    const rejectionClock = fetchedAt ?? issuedAt;
 
-    if (issuedAt && !isNaN(issuedAt.getTime())) {
-      const ageMs = Date.now() - issuedAt.getTime();
+    if (rejectionClock) {
+      const ageMs = Date.now() - rejectionClock.getTime();
       const ageMinutes = ageMs / (60 * 1000);
-      const rejectAgeMinutes = WEATHER_REJECT_AGE_MS / (60 * 1000); // 60 min
-      const warnAgeMinutes = WEATHER_WARN_AGE_MS / (60 * 1000); // 30 min
+      const basisNote = fetchedAt
+        ? ""
+        : " (fetch time unavailable — age measured from forecast model issuance)";
 
       if (ageMs > WEATHER_REJECT_AGE_MS) {
         // CLAUDE.md: "Reject stale data (weather >1hr)"
         warnings.push(
-          `🔴 CRITICAL: Weather data for ${location} is ${Math.round(ageMinutes)} minutes old - DATA REJECTED as stale. Verify weather independently before departure.`,
+          `🔴 CRITICAL: Weather data for ${location} is ${Math.round(ageMinutes)} minutes old - DATA REJECTED as stale${basisNote}. Verify weather independently before departure.`,
         );
       } else if (ageMs > WEATHER_WARN_AGE_MS) {
         warnings.push(
-          `⚠️ Weather data for ${location} is ${Math.round(ageMinutes)} minutes old and approaching staleness. Consider refreshing before departure.`,
+          `⚠️ Weather data for ${location} is ${Math.round(ageMinutes)} minutes old and approaching staleness${basisNote}. Consider refreshing before departure.`,
         );
       }
     } else {
-      // No issuedAt timestamp — cannot verify freshness
+      // No usable timestamp — cannot verify freshness
       warnings.push(
         `⚠️ Weather freshness for ${location} could not be verified - data age unknown. Verify independently before departure.`,
       );
+    }
+
+    // Transparency (never rejection): surface an old model run when the data
+    // itself was freshly fetched. Deliberately worded WITHOUT "REJECTED",
+    // "CRITICAL", or "⚠️" — the goNoGo mapper string-matches those tokens and
+    // a normal NOAA issuance cadence must not degrade the verdict.
+    if (fetchedAt && issuedAt) {
+      const issueAgeH = (Date.now() - issuedAt.getTime()) / 3_600_000;
+      if (issueAgeH >= 3) {
+        warnings.push(
+          `ℹ️ Forecast model run for ${location} is ${Math.round(issueAgeH)}h old — normal for NOAA forecast cadence; the data itself was freshly retrieved.`,
+        );
+      }
     }
 
     // Check for confidence level
@@ -2151,6 +2188,9 @@ export class SimpleOrchestrator {
     maxWaveM: number;
     minVisNm: number;
     issuedAt?: string;
+    /** When WE fetched the data from the provider (task C provenance) —
+     *  from the forecast body or the tool result's top-level metadata. */
+    fetchedAt?: string;
   } {
     const forecast = this.unwrapAgentData(weatherResponse);
     if (!forecast || typeof forecast !== "object") {
@@ -2178,10 +2218,15 @@ export class SimpleOrchestrator {
     const minVisNm = visData.length
       ? Math.min(...visData.map((v: any) => numOr(v.distance, Infinity)))
       : Infinity;
-    const issuedAt = forecast.issuedAt
-      ? new Date(forecast.issuedAt).toISOString()
-      : undefined;
-    return { maxWindKt, maxGustKt, maxWaveM, minVisNm, issuedAt };
+    const issuedAt =
+      isoOrUndefined(forecast.issuedAt) ??
+      isoOrUndefined(forecast.metadata?.issuedAt) ??
+      isoOrUndefined(weatherResponse?.metadata?.issuedAt);
+    const fetchedAt =
+      isoOrUndefined(forecast.fetchedAt) ??
+      isoOrUndefined(forecast.metadata?.fetchedAt) ??
+      isoOrUndefined(weatherResponse?.metadata?.fetchedAt);
+    return { maxWindKt, maxGustKt, maxWaveM, minVisNm, issuedAt, fetchedAt };
   }
 
   /**
@@ -2450,7 +2495,9 @@ export class SimpleOrchestrator {
       windStatus?: "agree" | "mild" | "divergent";
       waveStatus?: "agree" | "mild" | "divergent";
     },
-  ): import("../../agents/safety/src/risk-score").RiskInput {
+  ): import("../../agents/safety/src/risk-score").RiskInput & {
+    weatherAgeBasis: "fetchedAt" | "issuedAt" | null;
+  } {
     const vesselReq = (request?.vessel ?? {}) as Record<string, any>;
     const crewReq = (request?.vessel ?? request ?? {}) as Record<string, any>;
     const summary = (plan?.summary ?? {}) as Record<string, any>;
@@ -2462,18 +2509,31 @@ export class SimpleOrchestrator {
     const arrMetrics = this.extractWeatherMetrics(plan?.weather?.arrival);
     const weatherAvailable = !!depMetrics.issuedAt || !!arrMetrics.issuedAt;
 
-    // Tidal presence — plan key is `tides`, not `tidal`. Depth availability is
-    // gated on actually receiving tidal predictions, never on a truthy `{}`.
-    const tidalDepData = this.unwrapAgentData(plan?.tides?.departure);
-    const tidalArrData = this.unwrapAgentData(plan?.tides?.arrival);
-    const hasTidalData = (t: any): boolean =>
-      !!t &&
-      typeof t === "object" &&
-      (Array.isArray(t.predictions)
-        ? t.predictions.length > 0
-        : !!t.station || !!t.currentHeight);
-    const tidalAvailable =
-      hasTidalData(tidalDepData) || hasTidalData(tidalArrData);
+    // Weather age provenance: the score's staleness gate must key on FETCH
+    // age (metadata.fetchedAt — when we obtained the data), not model-run
+    // age. Worst case across departure/arrival (older timestamp wins). When
+    // no provider stamped fetchedAt, fall back to the model-issuance time —
+    // the older clock, so the fallback errs toward rejection — and mark the
+    // basis explicitly so consumers know which clock was used.
+    const olderIso = (a?: string, b?: string): string | undefined =>
+      a && b ? (a < b ? a : b) : (a ?? b);
+    const weatherFetchedAt = olderIso(
+      depMetrics.fetchedAt,
+      arrMetrics.fetchedAt,
+    );
+    const weatherIssuedAt = olderIso(depMetrics.issuedAt, arrMetrics.issuedAt);
+    const weatherAgeTimestamp = weatherFetchedAt ?? weatherIssuedAt;
+    const weatherAgeBasis: "fetchedAt" | "issuedAt" | null = weatherFetchedAt
+      ? "fetchedAt"
+      : weatherIssuedAt
+        ? "issuedAt"
+        : null;
+    if (weatherAvailable && weatherAgeBasis === "issuedAt") {
+      logger.info(
+        { weatherIssuedAt },
+        "Weather fetch timestamp missing — risk-score weather age based on model issuance (issuedAt)",
+      );
+    }
 
     const M_TO_FT = 3.28084;
     // Worst-case across departure + arrival per safety doctrine.
@@ -2494,8 +2554,18 @@ export class SimpleOrchestrator {
       numOr(summary.baseDuration, 0) ||
       numOr(plan?.route?.estimatedDuration, 0);
 
-    // Hazard detection — peer into the safety route block.
-    const hazards = (plan?.safety?.routeAnalysis?.hazards ?? []) as any[];
+    // Hazard detection — peer into the safety route block. `safetyRan` is
+    // the honesty gate: a failed safety agent (systemFailure /
+    // safetyCheckFailed fallback) is NOT "available with zero hazards".
+    const routeAnalysis = (plan?.safety?.routeAnalysis ?? {}) as Record<
+      string,
+      any
+    >;
+    const safetyRan =
+      !!plan?.safety &&
+      !plan?.safety?.systemFailure &&
+      !routeAnalysis?.safetyCheckFailed;
+    const hazards = (routeAnalysis?.hazards ?? []) as any[];
     const piracyOnRoute = hazards.some(
       (h: any) =>
         /piracy|anti-?shipping/i.test(h.type ?? "") ||
@@ -2508,6 +2578,29 @@ export class SimpleOrchestrator {
       /ice/i.test(h.type ?? ""),
     ).length;
     const navCount = (plan?.safety?.warnings ?? []).length;
+    const shallowCounts = countShallowWaterHazards(hazards);
+
+    // Depth — wired to the safety agent's ACTUAL output (stint 1 shapes),
+    // not the old tidal-presence proxy (tide predictions are not soundings).
+    //  - minClearanceFt: parsed from shallow_water hazards, which are only
+    //    emitted from VERIFIED soundings — never fabricated from a gap.
+    //  - unverified/sampled counts: from routeAnalysis.depthCoverage, so the
+    //    risk score's "unverified ⇒ unknown ⇒ CAUTION" path engages.
+    //  - available is true only when the safety agent ran AND actually
+    //    sampled depth points (depthCoverage.pointsSampled > 0 — a run with
+    //    no vessel draft skips depth checks and must stay "unknown").
+    const depthCoverage = routeAnalysis?.depthCoverage as
+      | {
+          pointsSampled?: number;
+          pointsVerified?: number;
+          pointsUnverified?: number;
+          note?: string;
+        }
+      | undefined;
+    const depthPointsSampled = numOr(depthCoverage?.pointsSampled, 0);
+    const depthAssessed =
+      safetyRan && !!depthCoverage && depthPointsSampled > 0;
+    const minClearanceFt = extractVerifiedMinClearanceFt(hazards);
 
     return {
       vessel: {
@@ -2550,29 +2643,46 @@ export class SimpleOrchestrator {
           Number.isFinite(maxWave) && maxWave > 0 ? maxWave : undefined,
         minVisibilityNm:
           Number.isFinite(minVis) && minVis < 99 ? minVis : undefined,
-        issuedAt: depMetrics.issuedAt ?? arrMetrics.issuedAt,
+        // The score's staleness clock — fetch time when stamped (task C
+        // provenance), else model-issuance time (fail-safe: older clock).
+        issuedAt: weatherAgeTimestamp,
         available: weatherAvailable,
       },
       depth: {
-        minClearanceFt: numOr(tidalDepData?.clearanceFt, NaN) || undefined,
-        available: tidalAvailable,
+        minClearanceFt,
+        unverifiedPointsCount: depthAssessed
+          ? numOr(depthCoverage?.pointsUnverified, 0)
+          : undefined,
+        pointsSampledCount: depthAssessed ? depthPointsSampled : undefined,
+        available: depthAssessed,
       },
       hazards: {
         activePiracyOnRoute: piracyOnRoute,
         restrictedAreasOnRoute: restrictedCount,
         iceHazardsOnRoute: iceCount,
         navWarningsCount: navCount,
-        available: !!plan?.safety,
+        shallowWaterCriticalCount: shallowCounts.critical,
+        shallowWaterModerateCount: shallowCounts.moderate,
+        // Honesty: only "available" when the safety agent actually ran.
+        available: safetyRan,
       },
       reserves: {
-        // The fuel/water calculator output (when present) lands at plan.fuelWater
-        fuelHoursPlanned: numOr(plan?.fuelWater?.fuelHoursNeeded, NaN),
-        fuelHoursAvailable: numOr(plan?.fuelWater?.fuelHoursAvailable, NaN),
-        waterDaysPlanned: numOr(plan?.fuelWater?.waterDaysNeeded, NaN),
-        waterDaysAvailable: numOr(plan?.fuelWater?.waterDaysAvailable, NaN),
+        // SHARED CONTRACT — plan.fuelWater (computed in planPassage from the
+        // buffered worst-case duration + motoring model). Absent fields stay
+        // undefined so the score treats them as unknown, never as a NaN
+        // comparison that would mis-fire the hard-fail.
+        fuelHoursPlanned: finiteOrUndefined(plan?.fuelWater?.fuelHoursPlanned),
+        fuelHoursAvailable: finiteOrUndefined(
+          plan?.fuelWater?.fuelHoursAvailable,
+        ),
+        waterDaysPlanned: finiteOrUndefined(plan?.fuelWater?.waterDaysPlanned),
+        waterDaysAvailable: finiteOrUndefined(
+          plan?.fuelWater?.waterDaysAvailable,
+        ),
         available: !!plan?.fuelWater,
       },
       modelDisagreement,
+      weatherAgeBasis,
     };
   }
 
@@ -2847,6 +2957,10 @@ export class SimpleOrchestrator {
         fuelRatePerHour: z.number().min(0).optional(), // litres/hour
         waterCapacity: z.number().min(0).optional(), // litres
         waterRatePerDay: z.number().min(0).optional(), // litres/day
+        // Fraction of passage time the engine runs (fuel model). Only
+        // honored for sailing vessels — non-sail vessels always plan 100%
+        // engine use (see resolveMotoringFraction). Sailboat default: 0.3.
+        motoringFraction: z.number().min(0).max(1).optional(),
       })
       .optional(),
     crew: z
@@ -4021,15 +4135,29 @@ export class SimpleOrchestrator {
         let refreshedPlan: any = plan;
         if (modelComparison) {
           try {
+            const refreshInput = this.buildRiskInput(plan, validation.data, {
+              windStatus: modelComparison.windSpeed?.status,
+              waveStatus: modelComparison.waveHeight?.status,
+            });
             const updated = (
               this.agents["safety"] as SafetyAgent
-            ).computeRiskScore(
-              this.buildRiskInput(plan, validation.data, {
-                windStatus: modelComparison.windSpeed?.status,
-                waveStatus: modelComparison.waveHeight?.status,
-              }),
-            );
-            if (updated) refreshedPlan = { ...plan, riskScore: updated };
+            ).computeRiskScore(refreshInput);
+            if (updated) {
+              (updated as any).weatherAgeBasis = refreshInput.weatherAgeBasis;
+              // Invariant 3: re-scored verdicts obey the same coherence
+              // backstop as the baseline score (see planPassage).
+              const downgradeCauses = applyRiskCoherenceBackstop(
+                updated,
+                (plan as any)?.summary?.warnings,
+              );
+              if (downgradeCauses) {
+                logger.warn(
+                  { planId: (plan as any)?.id, downgradeCauses },
+                  "Risk-score coherence backstop fired on multi-model refresh — GO downgraded to CAUTION",
+                );
+              }
+              refreshedPlan = { ...plan, riskScore: updated };
+            }
           } catch (err) {
             logger.warn(
               { err },
@@ -4268,15 +4396,29 @@ export class SimpleOrchestrator {
         let refreshedPlan: any = plan;
         if (modelComparison) {
           try {
+            const refreshInput = this.buildRiskInput(plan, validation.data, {
+              windStatus: modelComparison.windSpeed?.status,
+              waveStatus: modelComparison.waveHeight?.status,
+            });
             const updated = (
               this.agents["safety"] as SafetyAgent
-            ).computeRiskScore(
-              this.buildRiskInput(plan, validation.data, {
-                windStatus: modelComparison.windSpeed?.status,
-                waveStatus: modelComparison.waveHeight?.status,
-              }),
-            );
-            if (updated) refreshedPlan = { ...plan, riskScore: updated };
+            ).computeRiskScore(refreshInput);
+            if (updated) {
+              (updated as any).weatherAgeBasis = refreshInput.weatherAgeBasis;
+              // Invariant 3: re-scored verdicts obey the same coherence
+              // backstop as the baseline score (see planPassage).
+              const downgradeCauses = applyRiskCoherenceBackstop(
+                updated,
+                (plan as any)?.summary?.warnings,
+              );
+              if (downgradeCauses) {
+                logger.warn(
+                  { planId: (plan as any)?.id, downgradeCauses },
+                  "Risk-score coherence backstop fired on multi-model refresh — GO downgraded to CAUTION",
+                );
+              }
+              refreshedPlan = { ...plan, riskScore: updated };
+            }
           } catch (err) {
             logger.warn(
               { err },
@@ -8560,4 +8702,19 @@ function numOr(v: unknown, fallback: number): number {
     return Number.isFinite(n) ? n : fallback;
   }
   return fallback;
+}
+
+// Like numOr but with an honest absence: non-numeric input stays undefined so
+// downstream consumers (the risk score's reserves contract) treat it as
+// unknown instead of comparing against NaN.
+function finiteOrUndefined(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+// Parse a timestamp-ish value to a normalized ISO string, or undefined when
+// missing/unparseable (new Date(bad).toISOString() would throw a RangeError).
+function isoOrUndefined(v: unknown): string | undefined {
+  if (!v) return undefined;
+  const d = new Date(v as any);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : undefined;
 }
