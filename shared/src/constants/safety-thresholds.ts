@@ -25,11 +25,21 @@ export const WEATHER_DELAY_FACTOR = 1.2; // 20% weather delay buffer on all rout
 export const FUEL_WATER_RESERVE_FACTOR = 1.3; // 30% fuel/water reserve requirement
 
 // Passage plan safety statuses
+//
+// Precedence — a plan carries exactly ONE status; when multiple apply the
+// highest-severity wins:
+//   ROUTE_INFEASIBLE > SAFETY_UNVERIFIED > SAFETY_WARNING > COVERAGE_LIMITED > OK
+//
+// ROUTE_INFEASIBLE — the computed route is not navigable as planned (e.g.
+// total land intersection > 10 nm or any single crossing > 5 nm). The plan
+// must NEVER be presented as usable for navigation: no GO verdict, no
+// exports, no float plans, no save-to-history celebration.
 export const PLAN_STATUS = {
   OK: "OK",
   SAFETY_UNVERIFIED: "SAFETY_UNVERIFIED",
   SAFETY_WARNING: "SAFETY_WARNING",
   COVERAGE_LIMITED: "COVERAGE_LIMITED",
+  ROUTE_INFEASIBLE: "ROUTE_INFEASIBLE",
 } as const;
 
 export type PlanStatus = (typeof PLAN_STATUS)[keyof typeof PLAN_STATUS];

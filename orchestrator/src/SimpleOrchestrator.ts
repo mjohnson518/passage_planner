@@ -74,7 +74,16 @@ import {
   extractVerifiedMinClearanceFt,
   countShallowWaterHazards,
   applyRiskCoherenceBackstop,
+  classifyLandCheck,
+  deriveGoNoGo,
+  mapRouteFailureForResponse,
+  rankCompareCandidates,
+  MAX_ROUTE_FALLBACK_NM,
+  type CompareCandidate,
+  type LandCheckResult,
+  type RouteFailure,
 } from "./services/planning-helpers";
+import { LandQueryService } from "./services/LandQueryService";
 import * as crypto from "crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { v4 as uuidv4 } from "uuid";
@@ -116,6 +125,12 @@ export class SimpleOrchestrator {
    * development without a DB still serves planning calls.
    */
   private postgres: Pool | null = null;
+  /**
+   * Land-crossing detector (Phase 1 ocean-routing remediation). Reuses the
+   * shared postgres pool; when the pool is absent every check degrades to
+   * 'unchecked' + a loud warning — never a false 'clear'.
+   */
+  private landQuery: LandQueryService;
   private wss: WebSocketServer;
   private httpServer: http.Server;
   private app: express.Application;
@@ -261,6 +276,9 @@ export class SimpleOrchestrator {
     } else {
       logger.warn("DATABASE_URL not set — profile/billing endpoints will 503");
     }
+    // Reuse the shared pool (or its absence) — LandQueryService must never
+    // open a second pool of its own.
+    this.landQuery = new LandQueryService(this.postgres, logger);
 
     this.app = express();
     this.httpServer = http.createServer(this.app);
@@ -413,17 +431,30 @@ export class SimpleOrchestrator {
         ),
       ]).catch((error) => {
         logger.error({ error }, "Route agent error");
-        // Fallback to simple calculation
         const distance = this.calculateSimpleDistance(
           request.departure.latitude,
           request.departure.longitude,
           request.destination.latitude,
           request.destination.longitude,
         );
+        // The straight-line fallback is only acceptable for short hops
+        // (≤ MAX_ROUTE_FALLBACK_NM); it still goes through the land check.
+        // Beyond that a silent great-circle guess is a navigation hazard —
+        // flag it so planPassage marks the plan ROUTE_INFEASIBLE instead of
+        // shipping a fabricated route. Geometry is kept so the UI can show
+        // what failed.
+        const routeComputationFailed = distance > MAX_ROUTE_FALLBACK_NM;
+        if (routeComputationFailed) {
+          logger.error(
+            { distance, planningId },
+            "Route agent failed on a non-trivial route — plan will be ROUTE_INFEASIBLE (straight-line fallback refused)",
+          );
+        }
         return {
           waypoints: [request.departure, request.destination],
           totalDistance: distance,
           estimatedDuration: distance / (request.vessel?.cruiseSpeed || 5),
+          ...(routeComputationFailed ? { routeComputationFailed: true } : {}),
         };
       });
 
@@ -830,11 +861,88 @@ export class SimpleOrchestrator {
         (route as any)?.content?.find((c: any) => c.type === "data")?.data ??
         route;
 
+      // ------------------------------------------------------------------
+      // Phase 1 — land detection & ROUTE_INFEASIBLE (LIFE SAFETY).
+      // Run against the FULL waypoint list the route agent produced (either
+      // {latitude,longitude} or {lat,lon} shape), falling back to the
+      // endpoints when the route carries no usable waypoints. The check
+      // NEVER throws; DB failure surfaces as 'unchecked' + loud warning.
+      // Graded policy (classifyLandCheck): total > 10 nm or any single
+      // crossing > 5 nm ⇒ ROUTE_INFEASIBLE; smaller clips ⇒ CRITICAL
+      // warnings (SAFETY_WARNING); endpoint-on-land ⇒ advisory warning only.
+      // ------------------------------------------------------------------
+      const routeComputationFailed = !!(routeData as any)
+        ?.routeComputationFailed;
+      const rawLandWaypoints: any[] =
+        Array.isArray(routeData?.waypoints) && routeData.waypoints.length >= 2
+          ? routeData.waypoints
+          : routeWaypoints;
+      const waypointsForLandCheck = rawLandWaypoints
+        .map((wp: any) => ({
+          latitude: Number(wp?.latitude ?? wp?.lat),
+          longitude: Number(wp?.longitude ?? wp?.lon ?? wp?.lng),
+        }))
+        .filter(
+          (wp) => Number.isFinite(wp.latitude) && Number.isFinite(wp.longitude),
+        );
+      const landCheck: LandCheckResult = routeComputationFailed
+        ? {
+            status: "unchecked",
+            crossings: [],
+            totalCrossingNm: 0,
+            reason: "route computation failed",
+          }
+        : await this.landQuery.checkRouteLand(waypointsForLandCheck);
+      const landClassification = classifyLandCheck(landCheck);
+      const landWarnings = landClassification.warnings;
+      if (landCheck.status === "unchecked") {
+        logger.warn(
+          { planningId, reason: landCheck.reason },
+          "Land-crossing check did not run — plan carries explicit 'verify against charts' warning",
+        );
+      }
+
+      const routeFailure: RouteFailure | null = routeComputationFailed
+        ? {
+            reason: "route computation failed",
+            crossings: [],
+            totalCrossingNm: 0,
+          }
+        : landClassification.verdict === "infeasible"
+          ? {
+              reason: `Planned route crosses land for ≈${landCheck.totalCrossingNm.toFixed(1)} nm — not navigable as planned`,
+              crossings: landCheck.crossings,
+              totalCrossingNm: landCheck.totalCrossingNm,
+            }
+          : null;
+      const routeInfeasible = routeFailure !== null;
+      if (routeInfeasible) {
+        logger.warn(
+          { planningId, routeFailure },
+          "ROUTE_INFEASIBLE — skipping two-pass safety, brief re-issue, risk scoring, and crew certs",
+        );
+        // Audit trail: infeasibility is a safety decision and must be traceable.
+        this.auditLogger.logWarningGenerated(
+          planningId,
+          undefined,
+          "route_infeasible",
+          "critical",
+          undefined,
+          routeFailure.reason,
+        );
+      }
+
       // Two-pass safety: if route agent produced intermediate waypoints, re-run safety
-      // with the full waypoint list (initial safety check only had departure + destination)
+      // with the full waypoint list (initial safety check only had departure + destination).
+      // Skipped for infeasible routes — no point depth-checking a track that
+      // cannot be sailed; the plan ships route geometry + warnings only.
       let finalSafetyRoute = safetyRoute;
       const routeWaypointsFull: any[] = routeData?.waypoints;
-      if (Array.isArray(routeWaypointsFull) && routeWaypointsFull.length > 2) {
+      if (
+        !routeInfeasible &&
+        Array.isArray(routeWaypointsFull) &&
+        routeWaypointsFull.length > 2
+      ) {
         logger.info(
           { waypointCount: routeWaypointsFull.length, planningId },
           "Running two-pass safety check with full route waypoints",
@@ -886,7 +994,9 @@ export class SimpleOrchestrator {
       try {
         const briefDistance = numOr(routeData?.totalDistance, 0);
         const briefDuration = numOr(routeData?.estimatedDuration, 0);
-        if (briefDistance > 0) {
+        // Skipped when infeasible — re-issuing an offshore brief for a route
+        // that cannot be sailed lends it false legitimacy.
+        if (!routeInfeasible && briefDistance > 0) {
           safetyBriefFinal = await this.agents["safety"].callTool(
             "generate_safety_brief",
             {
@@ -1137,10 +1247,13 @@ export class SimpleOrchestrator {
 
       // Determine plan status based on safety findings
       // Precedence (highest first):
+      //   ROUTE_INFEASIBLE   — route crosses land / could not be computed (not navigable)
       //   SAFETY_UNVERIFIED  — safety agent failed to run (cannot trust the plan)
       //   SAFETY_WARNING     — critical/severe hazards detected
       //   COVERAGE_LIMITED   — request falls outside Helmwise's validated data region
       //   OK                 — no critical issues found
+      // ROUTE_INFEASIBLE outranks everything: a plan that cannot be sailed is
+      // more fundamental than any finding about the conditions along it.
       // Coverage ranks below safety findings because a route with an active hazard
       // is more urgent than one merely outside our preferred data region.
       const hasCriticalHazards =
@@ -1155,14 +1268,19 @@ export class SimpleOrchestrator {
             w &&
             typeof w === "object" &&
             (w.severity === "critical" || w.severity === "urgent"),
-        );
-      const planStatus: PlanStatus = safetySystemFailed
-        ? PLAN_STATUS.SAFETY_UNVERIFIED
-        : hasCriticalHazards
-          ? PLAN_STATUS.SAFETY_WARNING
-          : isCoverageLimited
-            ? PLAN_STATUS.COVERAGE_LIMITED
-            : PLAN_STATUS.OK;
+        ) ||
+        // Graded land policy: sub-threshold land clips are CRITICAL findings
+        // that drive SAFETY_WARNING while the plan still ships.
+        landClassification.verdict === "clip-warning";
+      const planStatus: PlanStatus = routeInfeasible
+        ? PLAN_STATUS.ROUTE_INFEASIBLE
+        : safetySystemFailed
+          ? PLAN_STATUS.SAFETY_UNVERIFIED
+          : hasCriticalHazards
+            ? PLAN_STATUS.SAFETY_WARNING
+            : isCoverageLimited
+              ? PLAN_STATUS.COVERAGE_LIMITED
+              : PLAN_STATUS.OK;
 
       const coverageDisclaimer = isCoverageLimited
         ? {
@@ -1182,6 +1300,11 @@ export class SimpleOrchestrator {
         id: planningId,
         timestamp: new Date().toISOString(),
         status: planStatus,
+        // Set only when status is ROUTE_INFEASIBLE: why the route is not
+        // navigable (land crossings with positions/lengths, or route
+        // computation failure). Route geometry + warnings still ship so the
+        // UI can show what's wrong. null on feasible plans.
+        routeFailure,
         request,
         route: routeData,
         weather: {
@@ -1251,6 +1374,7 @@ export class SimpleOrchestrator {
           // shown 7× buries the 16 other unique warnings around it.
           // Non-identical warnings are NEVER merged.
           warnings: dedupeWarnings([
+            ...landWarnings, // land-crossing findings (CRITICAL / unchecked notice)
             ...reserveWarnings, // fuel/water reserve violations (CRITICAL)
             ...(coverageDisclaimer
               ? [`⚠️ COVERAGE LIMITED: ${coverageDisclaimer.message}`]
@@ -1288,35 +1412,45 @@ export class SimpleOrchestrator {
       // the score has access to every other safety signal. The safety agent
       // never throws here (it returns null on internal failure) so a scoring
       // bug cannot block the plan response from reaching the user.
-      try {
-        const riskInput = this.buildRiskInput(passagePlan, request);
-        const riskScore = (
-          this.agents["safety"] as SafetyAgent
-        ).computeRiskScore(riskInput);
-        if (riskScore) {
-          // Provenance: which timestamp the score's weather age was computed
-          // from. 'issuedAt' means the fetch time was unavailable and the
-          // (older) model-issuance time was used — the fail-safe direction.
-          (riskScore as any).weatherAgeBasis = riskInput.weatherAgeBasis;
-          // Invariant 3 (coherence backstop): a GO verdict must never ship
-          // alongside a CRITICAL "DO NOT depart/PROCEED" warning. True
-          // hard-fails live in risk-score.ts — this net catches warning
-          // sources the score doesn't model yet. Logged so each firing can
-          // be traced back and eliminated at the source.
-          const downgradeCauses = applyRiskCoherenceBackstop(
-            riskScore,
-            passagePlan.summary.warnings,
-          );
-          if (downgradeCauses) {
-            logger.warn(
-              { planningId, downgradeCauses },
-              "Risk-score coherence backstop fired — GO downgraded to CAUTION",
+      // ROUTE_INFEASIBLE plans get NO risk score at all (not GO, not
+      // CAUTION): scoring the conditions along a route that cannot be sailed
+      // would lend it false legitimacy. riskScore must be ABSENT.
+      if (routeInfeasible) {
+        logger.info(
+          { planningId },
+          "Risk scoring skipped — plan is ROUTE_INFEASIBLE (riskScore intentionally absent)",
+        );
+      } else {
+        try {
+          const riskInput = this.buildRiskInput(passagePlan, request);
+          const riskScore = (
+            this.agents["safety"] as SafetyAgent
+          ).computeRiskScore(riskInput);
+          if (riskScore) {
+            // Provenance: which timestamp the score's weather age was computed
+            // from. 'issuedAt' means the fetch time was unavailable and the
+            // (older) model-issuance time was used — the fail-safe direction.
+            (riskScore as any).weatherAgeBasis = riskInput.weatherAgeBasis;
+            // Invariant 3 (coherence backstop): a GO verdict must never ship
+            // alongside a CRITICAL "DO NOT depart/PROCEED" warning. True
+            // hard-fails live in risk-score.ts — this net catches warning
+            // sources the score doesn't model yet. Logged so each firing can
+            // be traced back and eliminated at the source.
+            const downgradeCauses = applyRiskCoherenceBackstop(
+              riskScore,
+              passagePlan.summary.warnings,
             );
+            if (downgradeCauses) {
+              logger.warn(
+                { planningId, downgradeCauses },
+                "Risk-score coherence backstop fired — GO downgraded to CAUTION",
+              );
+            }
+            (passagePlan as any).riskScore = riskScore;
           }
-          (passagePlan as any).riskScore = riskScore;
+        } catch (err) {
+          logger.warn({ err }, "Risk score wiring failed; omitting from plan");
         }
-      } catch (err) {
-        logger.warn({ err }, "Risk score wiring failed; omitting from plan");
       }
 
       // F1 — crew certification check. When the caller passed a list of
@@ -1324,7 +1458,10 @@ export class SimpleOrchestrator {
       // them up and append expired-cert warnings to safety.warnings AND
       // summary.warnings so they surface in the existing safety output.
       // ADVISORY ONLY — never blocks the plan from returning.
+      // Skipped for ROUTE_INFEASIBLE plans: cert advisories on a route that
+      // cannot be sailed are noise next to the infeasibility finding.
       if (
+        !routeInfeasible &&
         Array.isArray(request.crewIds) &&
         request.crewIds.length > 0 &&
         request.userId &&
@@ -2414,69 +2551,15 @@ export class SimpleOrchestrator {
    * Returns null when every candidate errored so the UI can show a clear
    * "no comparison possible" state.
    */
-  private buildCompareSummary(
-    candidates: Array<
-      | {
-          departureTime: string;
-          status: "ok";
-          plan: {
-            riskScore?: { status: string; score: number };
-            summary?: { estimatedArrival?: unknown };
-          };
-        }
-      | { departureTime: string; status: "error"; error: string }
-    >,
-  ): { bestIndex: number | null; notes: string[] } {
-    const notes: string[] = [];
-    const ok = candidates
-      .map((c, i) => ({ c, i }))
-      .filter(
-        (
-          x,
-        ): x is {
-          c: Extract<(typeof candidates)[number], { status: "ok" }>;
-          i: number;
-        } => x.c.status === "ok",
-      );
-    if (ok.length === 0) {
-      notes.push("All candidate plans failed — try again or refine inputs.");
-      return { bestIndex: null, notes };
-    }
-    const statusRank: Record<string, number> = {
-      GO: 3,
-      CAUTION: 2,
-      "NO-GO": 1,
-    };
-    const scored = ok.map(({ c, i }) => {
-      const risk = c.plan.riskScore;
-      const eta = c.plan.summary?.estimatedArrival
-        ? new Date(c.plan.summary.estimatedArrival as string).getTime()
-        : Number.POSITIVE_INFINITY;
-      return {
-        i,
-        rank: risk ? (statusRank[risk.status] ?? 0) : 0,
-        score: risk?.score ?? 0,
-        eta,
-      };
-    });
-    scored.sort(
-      (a, b) => b.rank - a.rank || b.score - a.score || a.eta - b.eta,
-    );
-    const bestIndex = scored[0].i;
-    const best = candidates[bestIndex];
-    if (best.status === "ok" && best.plan.riskScore?.status === "NO-GO") {
-      notes.push(
-        "Every candidate is NO-GO. Reconsider the passage or wait for a better window.",
-      );
-    } else if (
-      best.status === "ok" &&
-      best.plan.riskScore?.status === "CAUTION"
-    ) {
-      notes.push(
-        "Best window is CAUTION — proceed only after reviewing the breakdown.",
-      );
-    }
-    return { bestIndex, notes };
+  private buildCompareSummary(candidates: CompareCandidate[]): {
+    bestIndex: number | null;
+    notes: string[];
+  } {
+    // Pure ranking lives in planning-helpers (unit-testable without the agent
+    // stack). ROUTE_INFEASIBLE candidates are excluded from "best window"
+    // outright — a route across land must never win on calm weather; when
+    // every candidate is infeasible the summary says so and bestIndex is null.
+    return rankCompareCandidates(candidates, PLAN_STATUS.ROUTE_INFEASIBLE);
   }
 
   /**
@@ -3265,38 +3348,16 @@ export class SimpleOrchestrator {
     const allWarnings = plan.summary?.warnings || [];
     const safetySystemFailed = plan.safety?.systemFailure;
 
-    let goNoGo: "GO" | "CAUTION" | "NO-GO" = "GO";
-    let overallRisk: "low" | "moderate" | "high" | "critical" = "low";
-    let safetyScore: "Excellent" | "Good" | "Fair" | "Poor" = "Excellent";
-
-    // Conservative safety derivation — any critical warning triggers NO-GO
-    const criticalWarnings = allWarnings.filter(
-      (w: string) =>
-        w.includes("CRITICAL") ||
-        w.includes("GALE") ||
-        w.includes("ROUGH SEAS") ||
-        w.includes("DANGEROUS") ||
-        w.includes("REJECTED") ||
-        w.includes("NO-GO"),
+    // Conservative safety derivation (pure helper — see planning-helpers):
+    // any critical warning triggers NO-GO, and ROUTE_INFEASIBLE FORCES
+    // NO-GO/suitableForPassage=false regardless of warning strings (the
+    // string matcher alone wouldn't fire for e.g. route-computation failure).
+    const routeInfeasible = plan.status === PLAN_STATUS.ROUTE_INFEASIBLE;
+    const { goNoGo, overallRisk, safetyScore } = deriveGoNoGo(
+      allWarnings,
+      !!safetySystemFailed,
+      routeInfeasible,
     );
-    const cautionWarnings = allWarnings.filter(
-      (w: string) =>
-        w.includes("⚠️") || w.includes("HAZARD") || w.includes("CAUTION"),
-    );
-
-    if (safetySystemFailed || criticalWarnings.length > 0) {
-      goNoGo = "NO-GO";
-      overallRisk = "critical";
-      safetyScore = "Poor";
-    } else if (cautionWarnings.length > 3) {
-      goNoGo = "CAUTION";
-      overallRisk = "high";
-      safetyScore = "Fair";
-    } else if (cautionWarnings.length > 0) {
-      goNoGo = "CAUTION";
-      overallRisk = "moderate";
-      safetyScore = "Good";
-    }
 
     // Extract weather data in the flat format frontend expects. `targetTime`
     // is the moment this location's forecast should describe (requested
@@ -3535,6 +3596,9 @@ export class SimpleOrchestrator {
       // SAFETY_WARNING / COVERAGE_LIMITED banners, data-staleness colouring, and
       // the isochrone overlay. These were previously dropped by the mapper.
       status: plan.status ?? null,
+      // W2 wire contract: { reason?, crossings?: [{label?, lengthNm?}],
+      // totalLandNm? } — null for feasible plans.
+      routeFailure: mapRouteFailureForResponse(plan.routeFailure),
       coverageDisclaimer: plan.coverageDisclaimer ?? null,
       timestamp: plan.timestamp ?? new Date().toISOString(),
       weatherRoute: plan.weatherRoute ?? null,
@@ -4133,7 +4197,12 @@ export class SimpleOrchestrator {
         // R1 → R2 link: when multi-model came back, re-score with the
         // disagreement input so divergent forecasts widen the safety bounds.
         let refreshedPlan: any = plan;
-        if (modelComparison) {
+        // Never (re)attach a risk score to a ROUTE_INFEASIBLE plan — the
+        // score must stay ABSENT (not GO/CAUTION) for non-navigable routes.
+        if (
+          modelComparison &&
+          (plan as any)?.status !== PLAN_STATUS.ROUTE_INFEASIBLE
+        ) {
           try {
             const refreshInput = this.buildRiskInput(plan, validation.data, {
               windStatus: modelComparison.windSpeed?.status,
@@ -4394,7 +4463,12 @@ export class SimpleOrchestrator {
         // R1 → R2 link: refresh risk score with multi-model disagreement so
         // divergent forecasts widen the safety bounds in the score.
         let refreshedPlan: any = plan;
-        if (modelComparison) {
+        // Never (re)attach a risk score to a ROUTE_INFEASIBLE plan — the
+        // score must stay ABSENT (not GO/CAUTION) for non-navigable routes.
+        if (
+          modelComparison &&
+          (plan as any)?.status !== PLAN_STATUS.ROUTE_INFEASIBLE
+        ) {
           try {
             const refreshInput = this.buildRiskInput(plan, validation.data, {
               windStatus: modelComparison.windSpeed?.status,
@@ -6364,6 +6438,17 @@ export class SimpleOrchestrator {
       } catch (error) {
         logger.error({ error, userId, passageId }, "Failed to load passage");
         return res.status(500).json({ error: "Failed to load passage" });
+      }
+
+      // SAFETY: a float plan tells search-and-rescue where to look. Filing
+      // one for a ROUTE_INFEASIBLE plan (route crosses land / could not be
+      // computed) would send SAR down a track the vessel cannot sail.
+      const storedPlanStatus = (passageRecord?.plan as any)?.status;
+      if (storedPlanStatus === PLAN_STATUS.ROUTE_INFEASIBLE) {
+        return res.status(409).json({
+          error:
+            "This plan's route is not navigable as planned (ROUTE_INFEASIBLE) — float plans cannot be sent for it. Re-plan the passage with a navigable route first.",
+        });
       }
 
       // 2. Load contacts (filtered by recipientIds if supplied).

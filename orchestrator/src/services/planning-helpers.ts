@@ -395,6 +395,383 @@ export function applyRiskCoherenceBackstop(
   return blocking;
 }
 
+// ---------------------------------------------------------------------------
+// Phase 1 — land detection & the graded land-crossing policy (ROUTE_INFEASIBLE)
+// ---------------------------------------------------------------------------
+
+/**
+ * Graded land-crossing policy thresholds (decided, see
+ * docs/OCEAN_ROUTING_REMEDIATION_PLAN.md Phase 1):
+ *  - total land intersection  > 10 nm  ⇒ ROUTE_INFEASIBLE
+ *  - any single crossing      >  5 nm  ⇒ ROUTE_INFEASIBLE
+ *  - anything smaller (headland clips, geocoded-city endpoints at Natural
+ *    Earth ±1-2 km fidelity) ⇒ CRITICAL warning naming the location, plan
+ *    still produced (SAFETY_WARNING status via hasCriticalHazards).
+ * Rationale: coastal great-circle routes legitimately clip headlands until
+ * waypoint editing (Phase 2) and auto-avoid (Phase 3) ship; a continent
+ * crossing must never pass. Fail-loud is satisfied by the CRITICAL warning.
+ */
+export const LAND_TOTAL_INFEASIBLE_NM = 10;
+export const LAND_SINGLE_INFEASIBLE_NM = 5;
+
+/**
+ * Straight-line 2-point fallback when the route agent fails is only
+ * acceptable for short hops. Beyond this, a silent great-circle guess across
+ * unknown water (or land) is a navigation hazard ⇒ ROUTE_INFEASIBLE instead.
+ */
+export const MAX_ROUTE_FALLBACK_NM = 50;
+
+/** Warning shown whenever the land check could not run. unchecked ≠ clear. */
+export const LAND_UNCHECKED_WARNING =
+  "⚠️ Land-crossing check unavailable — verify route against official charts";
+
+/** One contiguous land crossing reported by route_crosses_land(). */
+export interface LandCrossing {
+  segmentIndex: number;
+  lengthNm: number;
+  /** Representative point ON the crossing (ST_PointOnSurface). */
+  lat: number;
+  lon: number;
+}
+
+/**
+ * Result contract for LandQueryService.checkRouteLand.
+ * SAFETY: 'unchecked' means the check did not run end-to-end (DB down,
+ * timeout, missing table). It must NEVER be collapsed into 'clear' — the two
+ * verdicts drive different warnings.
+ */
+export interface LandCheckResult {
+  status: "clear" | "crossing" | "unchecked";
+  crossings: LandCrossing[];
+  totalCrossingNm: number;
+  /** Why the check degraded, when status is 'unchecked'. */
+  reason?: string;
+  /** Point-in-polygon test of the route's first/last coordinates. */
+  endpointsOnLand?: { departure: boolean; destination: boolean };
+}
+
+export type LandVerdict = "infeasible" | "clip-warning" | "clear" | "unchecked";
+
+/** The plan.routeFailure block set when a plan is ROUTE_INFEASIBLE. */
+export interface RouteFailure {
+  reason: string;
+  crossings: LandCrossing[];
+  totalCrossingNm: number;
+}
+
+/** "40.71°N, 74.01°W" — human-readable position for warning copy. */
+export function formatLandPosition(lat: number, lon: number): string {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return "unknown position";
+  const latLabel = `${Math.abs(lat).toFixed(2)}°${lat >= 0 ? "N" : "S"}`;
+  const lonLabel = `${Math.abs(lon).toFixed(2)}°${lon >= 0 ? "E" : "W"}`;
+  return `${latLabel}, ${lonLabel}`;
+}
+
+/**
+ * Apply the graded land-crossing policy to a LandCheckResult.
+ *
+ * Endpoint-on-land findings ALWAYS surface as warnings but never make a route
+ * infeasible by themselves — a geocoded city centre sitting ~1 km inside the
+ * Natural Earth coastline is expected at this dataset fidelity.
+ */
+export function classifyLandCheck(result: LandCheckResult | null | undefined): {
+  verdict: LandVerdict;
+  warnings: string[];
+} {
+  const endpointWarnings: string[] = [];
+  if (result?.endpointsOnLand?.departure) {
+    endpointWarnings.push(
+      "⚠️ Departure coordinate appears to be on land — verify position",
+    );
+  }
+  if (result?.endpointsOnLand?.destination) {
+    endpointWarnings.push(
+      "⚠️ Destination coordinate appears to be on land — verify position",
+    );
+  }
+
+  if (!result || result.status === "unchecked") {
+    return {
+      verdict: "unchecked",
+      warnings: [LAND_UNCHECKED_WARNING, ...endpointWarnings],
+    };
+  }
+
+  const crossings = Array.isArray(result.crossings) ? result.crossings : [];
+  if (result.status === "clear" || crossings.length === 0) {
+    return { verdict: "clear", warnings: endpointWarnings };
+  }
+
+  const totalNm = Number.isFinite(result.totalCrossingNm)
+    ? result.totalCrossingNm
+    : crossings.reduce(
+        (sum, c) => sum + (Number.isFinite(c?.lengthNm) ? c.lengthNm : 0),
+        0,
+      );
+  let longest: LandCrossing | undefined;
+  for (const c of crossings) {
+    if (
+      Number.isFinite(c?.lengthNm) &&
+      (longest === undefined || c.lengthNm > longest.lengthNm)
+    ) {
+      longest = c;
+    }
+  }
+
+  if (
+    totalNm > LAND_TOTAL_INFEASIBLE_NM ||
+    (longest !== undefined && longest.lengthNm > LAND_SINGLE_INFEASIBLE_NM)
+  ) {
+    const longestNote = longest
+      ? ` (largest single crossing ≈${longest.lengthNm.toFixed(1)} nm near ${formatLandPosition(longest.lat, longest.lon)})`
+      : "";
+    return {
+      verdict: "infeasible",
+      warnings: [
+        `🛑 CRITICAL: ROUTE NOT NAVIGABLE — planned track crosses land for ≈${totalNm.toFixed(1)} nm${longestNote}. ` +
+          "DO NOT DEPART on this route — it cannot be sailed as planned.",
+        ...endpointWarnings,
+      ],
+    };
+  }
+
+  // Small clips: CRITICAL warning naming each location; plan still produced.
+  // "DO NOT PROCEED" phrasing deliberately matches BLOCKING_WARNING_RE so the
+  // coherence backstop keeps a GO verdict off the table while these stand.
+  const clipWarnings = crossings.map(
+    (c) =>
+      `🔴 CRITICAL: Route crosses land near ${formatLandPosition(c.lat, c.lon)} ` +
+      `(≈${(Number.isFinite(c.lengthNm) ? c.lengthNm : 0).toFixed(2)} nm). ` +
+      "DO NOT PROCEED as planned — alter course to clear this area and verify position against official charts.",
+  );
+  return {
+    verdict: "clip-warning",
+    warnings: [...clipWarnings, ...endpointWarnings],
+  };
+}
+
+/**
+ * Map the internal plan.routeFailure block to the wire shape the frontend
+ * renders (W2 contract: { reason?, crossings?: [{label?, lengthNm?}],
+ * totalLandNm? }). Returns null for feasible plans.
+ */
+export function mapRouteFailureForResponse(
+  routeFailure: RouteFailure | null | undefined,
+): {
+  reason: string;
+  crossings: Array<{ label: string; lengthNm: number }>;
+  totalLandNm: number;
+} | null {
+  if (!routeFailure) return null;
+  return {
+    reason: routeFailure.reason,
+    crossings: (Array.isArray(routeFailure.crossings)
+      ? routeFailure.crossings
+      : []
+    ).map((c) => ({
+      label: `near ${formatLandPosition(c.lat, c.lon)}`,
+      lengthNm: Number.isFinite(c?.lengthNm) ? c.lengthNm : 0,
+    })),
+    totalLandNm: Number.isFinite(routeFailure.totalCrossingNm)
+      ? routeFailure.totalCrossingNm
+      : 0,
+  };
+}
+
+/**
+ * Build the GeoJSON geometry route_crosses_land() expects from a waypoint
+ * list ([lon, lat] order!), SPLITTING at the antimeridian: whenever
+ * consecutive longitudes jump by more than 180°, the leg is cut at ±180 with
+ * a linearly-interpolated latitude so the jump segment itself stays covered
+ * (a planar LineString drawn straight across would test a false track across
+ * the entire world). Returns null when fewer than 2 usable points exist —
+ * callers must degrade to 'unchecked', never 'clear'.
+ */
+export function buildLandCheckGeometry(
+  waypoints: Array<{ latitude: number; longitude: number }>,
+):
+  | { type: "LineString"; coordinates: number[][] }
+  | { type: "MultiLineString"; coordinates: number[][][] }
+  | null {
+  const points = (Array.isArray(waypoints) ? waypoints : []).filter(
+    (wp) => Number.isFinite(wp?.latitude) && Number.isFinite(wp?.longitude),
+  );
+  if (points.length < 2) return null;
+
+  const parts: number[][][] = [];
+  let part: number[][] = [[points[0].longitude, points[0].latitude]];
+  for (let i = 1; i < points.length; i++) {
+    const prev = points[i - 1];
+    const cur = points[i];
+    const dLon = cur.longitude - prev.longitude;
+    if (Math.abs(dLon) > 180) {
+      // Leg crosses the antimeridian. Cut at ±180 on prev's side, resume at
+      // ∓180, interpolating latitude on the unwrapped longitude axis.
+      const boundaryPrev = dLon > 0 ? -180 : 180;
+      const unwrappedCur = cur.longitude + (dLon > 0 ? -360 : 360);
+      const denom = unwrappedCur - prev.longitude;
+      const t = denom !== 0 ? (boundaryPrev - prev.longitude) / denom : 0;
+      const latAtBoundary = prev.latitude + t * (cur.latitude - prev.latitude);
+      part.push([boundaryPrev, latAtBoundary]);
+      if (part.length >= 2) parts.push(part);
+      part = [
+        [-boundaryPrev, latAtBoundary],
+        [cur.longitude, cur.latitude],
+      ];
+    } else {
+      part.push([cur.longitude, cur.latitude]);
+    }
+  }
+  if (part.length >= 2) parts.push(part);
+  if (parts.length === 0) return null;
+  return parts.length === 1
+    ? { type: "LineString", coordinates: parts[0] }
+    : { type: "MultiLineString", coordinates: parts };
+}
+
+// ---------------------------------------------------------------------------
+// GO/CAUTION/NO-GO derivation + compare-candidate ranking (pure, testable)
+// ---------------------------------------------------------------------------
+
+export interface GoNoGoDerivation {
+  goNoGo: "GO" | "CAUTION" | "NO-GO";
+  overallRisk: "low" | "moderate" | "high" | "critical";
+  safetyScore: "Excellent" | "Good" | "Fair" | "Poor";
+}
+
+/**
+ * Conservative GO/CAUTION/NO-GO derivation from the plan's flat warning
+ * strings (extracted from mapPlanToAnalyzeResponse so it is unit-testable).
+ * ROUTE_INFEASIBLE forces NO-GO unconditionally — the string matcher cannot
+ * be trusted to fire for every infeasibility reason (e.g. a route-computation
+ * failure carries only a ⚠️ unchecked-land warning).
+ */
+export function deriveGoNoGo(
+  allWarnings: readonly string[],
+  safetySystemFailed: boolean,
+  routeInfeasible: boolean,
+): GoNoGoDerivation {
+  if (routeInfeasible) {
+    return { goNoGo: "NO-GO", overallRisk: "critical", safetyScore: "Poor" };
+  }
+
+  const criticalWarnings = allWarnings.filter(
+    (w) =>
+      w.includes("CRITICAL") ||
+      w.includes("GALE") ||
+      w.includes("ROUGH SEAS") ||
+      w.includes("DANGEROUS") ||
+      w.includes("REJECTED") ||
+      w.includes("NO-GO"),
+  );
+  const cautionWarnings = allWarnings.filter(
+    (w) => w.includes("⚠️") || w.includes("HAZARD") || w.includes("CAUTION"),
+  );
+
+  if (safetySystemFailed || criticalWarnings.length > 0) {
+    return { goNoGo: "NO-GO", overallRisk: "critical", safetyScore: "Poor" };
+  }
+  if (cautionWarnings.length > 3) {
+    return { goNoGo: "CAUTION", overallRisk: "high", safetyScore: "Fair" };
+  }
+  if (cautionWarnings.length > 0) {
+    return { goNoGo: "CAUTION", overallRisk: "moderate", safetyScore: "Good" };
+  }
+  return { goNoGo: "GO", overallRisk: "low", safetyScore: "Excellent" };
+}
+
+export type CompareCandidate =
+  | {
+      departureTime: string;
+      status: "ok";
+      plan: {
+        status?: string;
+        riskScore?: { status: string; score: number };
+        summary?: { estimatedArrival?: unknown };
+      };
+    }
+  | { departureTime: string; status: "error"; error: string };
+
+/**
+ * Rank compare candidates into a best-window recommendation. Pure — extracted
+ * from SimpleOrchestrator.buildCompareSummary so the ROUTE_INFEASIBLE
+ * exclusion is unit-testable without booting the agent stack.
+ *
+ * ROUTE_INFEASIBLE candidates are EXCLUDED from ranking outright: a route
+ * that crosses land must never win "best window" no matter how calm the
+ * weather is. When every candidate is infeasible the summary says so and no
+ * best index is returned.
+ */
+export function rankCompareCandidates(
+  candidates: readonly CompareCandidate[],
+  routeInfeasibleStatus: string,
+): { bestIndex: number | null; notes: string[] } {
+  const notes: string[] = [];
+  const ok = candidates
+    .map((c, i) => ({ c, i }))
+    .filter(
+      (
+        x,
+      ): x is {
+        c: Extract<CompareCandidate, { status: "ok" }>;
+        i: number;
+      } => x.c.status === "ok",
+    );
+  if (ok.length === 0) {
+    notes.push("All candidate plans failed — try again or refine inputs.");
+    return { bestIndex: null, notes };
+  }
+
+  const feasible = ok.filter(
+    ({ c }) => c.plan?.status !== routeInfeasibleStatus,
+  );
+  if (feasible.length < ok.length) {
+    notes.push(
+      `${ok.length - feasible.length} candidate window(s) excluded — route not navigable as planned.`,
+    );
+  }
+  if (feasible.length === 0) {
+    notes.push(
+      "Every candidate route is not navigable as planned (crosses land or route computation failed). No departure window can be recommended — fix the route first.",
+    );
+    return { bestIndex: null, notes };
+  }
+
+  const statusRank: Record<string, number> = {
+    GO: 3,
+    CAUTION: 2,
+    "NO-GO": 1,
+  };
+  const scored = feasible.map(({ c, i }) => {
+    const risk = c.plan.riskScore;
+    const eta = c.plan.summary?.estimatedArrival
+      ? new Date(c.plan.summary.estimatedArrival as string).getTime()
+      : Number.POSITIVE_INFINITY;
+    return {
+      i,
+      rank: risk ? (statusRank[risk.status] ?? 0) : 0,
+      score: risk?.score ?? 0,
+      eta,
+    };
+  });
+  scored.sort((a, b) => b.rank - a.rank || b.score - a.score || a.eta - b.eta);
+  const bestIndex = scored[0].i;
+  const best = candidates[bestIndex];
+  if (best.status === "ok" && best.plan.riskScore?.status === "NO-GO") {
+    notes.push(
+      "Every candidate is NO-GO. Reconsider the passage or wait for a better window.",
+    );
+  } else if (
+    best.status === "ok" &&
+    best.plan.riskScore?.status === "CAUTION"
+  ) {
+    notes.push(
+      "Best window is CAUTION — proceed only after reviewing the breakdown.",
+    );
+  }
+  return { bestIndex, notes };
+}
+
 /**
  * Cross-field request checks Zod's per-field shape validation cannot
  * express. Returns an actionable error string, or null when valid.

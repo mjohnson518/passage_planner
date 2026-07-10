@@ -40,6 +40,11 @@ export function PlannerResults({
   onSelectCompare,
   onSaved,
 }: PlannerResultsProps) {
+  // ROUTE_INFEASIBLE — the route crosses land and must never be presented as
+  // usable: suppress the GO-looking verdict cards (SafetyDecisionCard,
+  // RiskScoreCard) and disable save/export/float-plan actions. The banner,
+  // warnings, and route map stay visible so the mariner can see WHY.
+  const routeInfeasible = passagePlan.status === "ROUTE_INFEASIBLE";
   return (
     <>
       {/* Persistent WebSocket connection status — always visible when a plan is displayed */}
@@ -58,8 +63,10 @@ export function PlannerResults({
       <div className="space-y-6 mb-6">
         <PlannerSafetyBanners passagePlan={passagePlan} />
 
-        {/* Safety Decision - PROMINENT DISPLAY */}
-        <SafetyDecisionCard passagePlan={passagePlan} />
+        {/* Safety Decision - PROMINENT DISPLAY. Suppressed when the route is
+            infeasible — a GO/CAUTION verdict beside "not navigable" would be
+            incoherent. */}
+        {!routeInfeasible && <SafetyDecisionCard passagePlan={passagePlan} />}
 
         {/* Route Summary */}
         <RouteSummaryCard passagePlan={passagePlan} />
@@ -79,7 +86,7 @@ export function PlannerResults({
             backend produced a score (i.e. for every authenticated plan).
             Decision support, not a decision — the disclaimers inside the
             card make that contract explicit. */}
-        {passagePlan.riskScore && (
+        {!routeInfeasible && passagePlan.riskScore && (
           <RiskScoreCard riskScore={passagePlan.riskScore} />
         )}
 
@@ -112,7 +119,9 @@ export function PlannerResults({
         {/* Port Information */}
         <PortInfoCard passagePlan={passagePlan} />
 
-        {/* Interactive Route Map */}
+        {/* Interactive Route Map — always rendered (the map is exactly how a
+            mariner sees WHERE an infeasible route crosses land), but
+            save/export/float-plan actions are disabled when infeasible. */}
         <RouteVisualizationCard
           passagePlan={passagePlan}
           departure={formData.departure}
@@ -122,6 +131,7 @@ export function PlannerResults({
           destinationCoords={formData.destinationCoords}
           savedPassageId={savedPassageId}
           onSaved={onSaved}
+          suppressActions={routeInfeasible}
         />
 
         {/* Summary and Recommendations */}

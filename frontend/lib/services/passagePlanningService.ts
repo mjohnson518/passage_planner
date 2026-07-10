@@ -75,12 +75,35 @@ export interface PassagePlanningRequest {
  * SAFETY_WARNING — critical hazard detected on the route
  * SAFETY_UNVERIFIED — safety system failed to run (fail-closed, show caution)
  * COVERAGE_LIMITED — route exits Helmwise's validated coverage region; data fidelity is degraded
+ * ROUTE_INFEASIBLE — route is not navigable as planned (crosses land); never use for navigation
+ *
+ * Values live in lib/plan-status.ts (mirror of the shared PLAN_STATUS enum,
+ * drift-guarded by the shared-constants parity test).
  */
-export type PlanStatus =
-  | "OK"
-  | "SAFETY_WARNING"
-  | "SAFETY_UNVERIFIED"
-  | "COVERAGE_LIMITED";
+export type { PlanStatus } from "../plan-status";
+import type { PlanStatus } from "../plan-status";
+
+/** One detected land crossing along the computed route. */
+export interface RouteLandCrossing {
+  /** Human-readable location, e.g. "Newfoundland" or "48.2°N 66.5°W". */
+  label?: string;
+  /** Length of this crossing in nautical miles. */
+  lengthNm?: number;
+}
+
+/**
+ * Why the route was declared ROUTE_INFEASIBLE (or why a smaller land clip
+ * produced a CRITICAL warning). Present when the routing engine detected
+ * land intersections.
+ */
+export interface RouteFailure {
+  /** Human-readable explanation for the mariner. */
+  reason?: string;
+  /** Individual land crossings, worst first. */
+  crossings?: RouteLandCrossing[];
+  /** Total route distance over land, nautical miles. */
+  totalLandNm?: number;
+}
 
 export interface CoverageDisclaimer {
   outOfCoveragePoint: { lat: number; lon: number; label?: string };
@@ -98,6 +121,10 @@ export interface PassagePlanningResponse {
   timestamp?: string;
   /** Safety fail-closed status */
   status?: PlanStatus;
+  /** Present when the routing engine detected land intersections — always set
+   *  when status === ROUTE_INFEASIBLE, may accompany a CRITICAL warning for
+   *  smaller headland clips. */
+  routeFailure?: RouteFailure | null;
   /** Weather-optimized route (isochrone), when available */
   weatherRoute?: {
     waypoints?: Array<{ latitude: number; longitude: number; name?: string }>;

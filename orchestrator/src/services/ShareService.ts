@@ -40,6 +40,19 @@ export interface ShareTokenRecord {
 }
 
 export interface PublicSharePayload {
+  /**
+   * Plan status (OK | COVERAGE_LIMITED | SAFETY_WARNING | SAFETY_UNVERIFIED |
+   * ROUTE_INFEASIBLE). Deliberately on the allow-list: a recipient must never
+   * see a shared route as clean when the owner's copy says it is not
+   * navigable or carries safety warnings.
+   */
+  status?: string;
+  /** Why a ROUTE_INFEASIBLE plan is not navigable (W2 wire shape). */
+  routeFailure?: {
+    reason?: string;
+    crossings?: Array<{ label?: string; lengthNm?: number }>;
+    totalLandNm?: number;
+  };
   vessel: {
     name?: string;
     type?: string;
@@ -308,7 +321,40 @@ export class ShareService {
       ? String(rawSender).trim().split(/\s+/)[0] || null
       : null;
 
+    // Status + routeFailure pass through (defensively re-shaped) so a shared
+    // ROUTE_INFEASIBLE plan cannot masquerade as a clean one. Stored plans may
+    // carry either the internal crossing shape ({lat,lon,lengthNm,
+    // totalCrossingNm}) or the mapped wire shape ({label,lengthNm,
+    // totalLandNm}) depending on which response the client saved.
+    const rawFailure = plan.routeFailure as Record<string, any> | null;
+    const routeFailure: PublicSharePayload["routeFailure"] = rawFailure
+      ? {
+          reason:
+            typeof rawFailure.reason === "string"
+              ? rawFailure.reason
+              : undefined,
+          crossings: Array.isArray(rawFailure.crossings)
+            ? rawFailure.crossings.slice(0, 10).map((c: any) => ({
+                label:
+                  typeof c?.label === "string"
+                    ? c.label
+                    : Number.isFinite(c?.lat) && Number.isFinite(c?.lon)
+                      ? `near ${Math.abs(c.lat).toFixed(2)}°${c.lat >= 0 ? "N" : "S"}, ${Math.abs(c.lon).toFixed(2)}°${c.lon >= 0 ? "E" : "W"}`
+                      : undefined,
+                lengthNm: Number.isFinite(c?.lengthNm) ? c.lengthNm : undefined,
+              }))
+            : undefined,
+          totalLandNm: Number.isFinite(rawFailure.totalLandNm)
+            ? rawFailure.totalLandNm
+            : Number.isFinite(rawFailure.totalCrossingNm)
+              ? rawFailure.totalCrossingNm
+              : undefined,
+        }
+      : undefined;
+
     const payload: PublicSharePayload = {
+      status: typeof plan.status === "string" ? plan.status : undefined,
+      routeFailure,
       vessel: {
         // Identifiers (registration, MMSI, EPIRB, InReach) are intentionally
         // omitted — exposing them enables maritime impersonation and beacon

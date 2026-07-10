@@ -343,6 +343,16 @@ export function usePlannerState() {
         case "planning_completed":
           setPassagePlan(update.plan);
           setLoading(false);
+          if (update.plan?.status === "ROUTE_INFEASIBLE") {
+            // Never celebrate a route that crosses land — and never count it
+            // as a created passage in analytics.
+            toast.error("Route not navigable — see details");
+            analytics.track("passage_infeasible", {
+              departure_port: formLabelsRef.current.departure,
+              destination_port: formLabelsRef.current.destination,
+            });
+            break;
+          }
           toast.success("Passage plan complete!");
 
           // Track successful passage creation
@@ -502,9 +512,16 @@ export function usePlannerState() {
         // internal `plan` — the results renderer crashes on the raw shape.
         if (selected && selected.status === "ok" && selected.analysis) {
           setPassagePlan(selected.analysis);
-          toast.success(
-            `Compared ${cmp.candidates.length} windows. Showing ${cmp.bestIndex === initialIdx ? "best" : "first available"} candidate.`,
-          );
+          if (selected.analysis.status === "ROUTE_INFEASIBLE") {
+            // Belt-and-braces: the backend excludes infeasible candidates
+            // from bestIndex, but the first-available fallback can still
+            // land here — never celebrate an unnavigable route.
+            toast.error("Route not navigable — see details");
+          } else {
+            toast.success(
+              `Compared ${cmp.candidates.length} windows. Showing ${cmp.bestIndex === initialIdx ? "best" : "first available"} candidate.`,
+            );
+          }
         } else {
           toast.error("All candidate plans failed. Check your inputs.");
         }
@@ -519,6 +536,19 @@ export function usePlannerState() {
 
       setPassagePlan(result);
       setLoading(false);
+
+      if (result.status === "ROUTE_INFEASIBLE") {
+        // The plan renders (banner + map showing WHERE it crosses land) but
+        // is never celebrated as a success, and never counted as a created
+        // passage in analytics — distinct event instead.
+        toast.error("Route not navigable — see details");
+        analytics.track("passage_infeasible", {
+          distance_nm: result.route?.distance ?? null,
+          departure_port: formData.departure,
+          destination_port: formData.destination,
+        });
+        return;
+      }
 
       toast.success("Passage plan complete - all 6 data sources loaded!");
 

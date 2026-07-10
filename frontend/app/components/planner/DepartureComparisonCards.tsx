@@ -136,7 +136,12 @@ export function DepartureComparisonCards({
           )}
         >
           {candidates.map((c, idx) => {
-            const isBest = bestIndex === idx;
+            // ROUTE_INFEASIBLE candidates are greyed out and can never be
+            // "Best" — belt-and-braces with the backend, which also excludes
+            // them from bestIndex ranking.
+            const infeasible =
+              c.status === "ok" && c.analysis?.status === "ROUTE_INFEASIBLE";
+            const isBest = bestIndex === idx && !infeasible;
             const isSelected = selectedIndex === idx;
 
             if (c.status === "error") {
@@ -171,9 +176,14 @@ export function DepartureComparisonCards({
             return (
               <div
                 key={c.departureTime}
+                data-testid={
+                  infeasible ? "compare-candidate-infeasible" : undefined
+                }
                 className={cn(
                   "rounded-md border-2 p-4 flex flex-col gap-3 transition-all",
-                  meta.classes,
+                  infeasible
+                    ? "border-muted bg-muted/30 text-muted-foreground opacity-70"
+                    : meta.classes,
                   isSelected && "ring-2 ring-primary ring-offset-2",
                 )}
               >
@@ -186,6 +196,12 @@ export function DepartureComparisonCards({
                       {formatTime(c.departureTime)}
                     </p>
                   </div>
+                  {infeasible && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-destructive/10 text-destructive px-2 py-0.5 text-xs font-medium">
+                      <XCircle className="h-3 w-3" />
+                      Not navigable
+                    </span>
+                  )}
                   {isBest && (
                     <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 text-primary px-2 py-0.5 text-xs font-medium">
                       <Crown className="h-3 w-3" />
@@ -195,12 +211,25 @@ export function DepartureComparisonCards({
                 </div>
 
                 <div className="flex items-baseline gap-2">
-                  <meta.Icon className="h-5 w-5" />
-                  <span className="font-display text-2xl">{meta.label}</span>
-                  {risk && (
-                    <span className="text-sm font-medium tabular-nums opacity-80">
-                      {risk.score}/100
-                    </span>
+                  {infeasible ? (
+                    <>
+                      <XCircle className="h-5 w-5 text-destructive" />
+                      <span className="font-display text-2xl text-destructive">
+                        NOT NAVIGABLE
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <meta.Icon className="h-5 w-5" />
+                      <span className="font-display text-2xl">
+                        {meta.label}
+                      </span>
+                      {risk && (
+                        <span className="text-sm font-medium tabular-nums opacity-80">
+                          {risk.score}/100
+                        </span>
+                      )}
+                    </>
                   )}
                 </div>
 

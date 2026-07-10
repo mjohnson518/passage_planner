@@ -1,4 +1,5 @@
 import type { PassagePlanningResponse } from "../../../lib/services/passagePlanningService";
+import { isKnownPlanStatus } from "../../../lib/plan-status";
 
 interface PlannerSafetyBannersProps {
   passagePlan: PassagePlanningResponse;
@@ -7,8 +8,45 @@ interface PlannerSafetyBannersProps {
 export function PlannerSafetyBanners({
   passagePlan,
 }: PlannerSafetyBannersProps) {
+  const routeFailure = passagePlan.routeFailure;
   return (
     <>
+      {/* ROUTE_INFEASIBLE — highest-precedence status. The computed route is
+          not navigable (crosses land); the plan must never be used. */}
+      {passagePlan.status === "ROUTE_INFEASIBLE" && (
+        <div
+          className="rounded-md border-2 border-destructive bg-destructive/5 px-5 py-4"
+          role="alert"
+          data-testid="planner-route-infeasible-banner"
+        >
+          <p className="font-bold text-destructive text-base uppercase tracking-wide mb-1">
+            ⚠ Route not navigable as planned
+          </p>
+          <p className="text-destructive/80 text-sm mb-2">
+            {routeFailure?.reason ||
+              "The computed route crosses land and cannot be sailed as planned."}
+          </p>
+          {routeFailure?.crossings && routeFailure.crossings.length > 0 && (
+            <div className="text-destructive/80 text-sm mb-2">
+              <p className="font-semibold mb-1">Land crossings detected:</p>
+              <ul className="list-disc list-inside space-y-0.5">
+                {routeFailure.crossings.map((crossing, idx) => (
+                  <li key={`${crossing.label ?? "crossing"}-${idx}`}>
+                    {crossing.label ?? "Unnamed location"}
+                    {typeof crossing.lengthNm === "number"
+                      ? ` — ${crossing.lengthNm.toFixed(1)} nm over land`
+                      : ""}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <p className="text-destructive text-sm font-bold">
+            Do not use this plan for navigation.
+          </p>
+        </div>
+      )}
+
       {/* SAFETY_UNVERIFIED critical banner — shown when SafetyAgent failed */}
       {passagePlan.status === "SAFETY_UNVERIFIED" && (
         <div
@@ -76,6 +114,27 @@ export function PlannerSafetyBanners({
             )}
         </div>
       )}
+
+      {/* Exhaustiveness backstop — the server may ship a status this build
+          doesn't know yet. An unknown non-OK status must NEVER render
+          silently as if the plan were clean; show a default caution banner. */}
+      {typeof passagePlan.status === "string" &&
+        !isKnownPlanStatus(passagePlan.status) && (
+          <div
+            className="rounded-md border-2 border-warning bg-warning/5 px-5 py-4"
+            role="alert"
+            data-testid="planner-unknown-status-banner"
+          >
+            <p className="font-bold text-warning text-base uppercase tracking-wide mb-1">
+              ⚠ Plan status: {passagePlan.status}
+            </p>
+            <p className="text-warning/80 text-sm">
+              This plan carries a status this version of Helmwise does not
+              recognize — review all warnings before use, and verify conditions
+              against official sources before departure.
+            </p>
+          </div>
+        )}
     </>
   );
 }

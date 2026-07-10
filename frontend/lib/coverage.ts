@@ -5,6 +5,10 @@
  * directly from the frontend. Keep in sync with the shared module — both files
  * define the same bounding boxes so the planner's pre-submit gate matches the
  * orchestrator's post-plan COVERAGE_LIMITED status.
+ *
+ * Drift is guarded: the jest parity test at
+ * app/__tests__/shared-parity/shared-constants-parity.test.ts imports BOTH
+ * modules and fails CI if these boxes stop matching the shared constants.
  */
 
 export interface CoverageRegion {
@@ -15,7 +19,7 @@ export interface CoverageRegion {
   lonRange: [number, number];
 }
 
-const COVERAGE_REGIONS: CoverageRegion[] = [
+export const COVERAGE_REGIONS: CoverageRegion[] = [
   {
     name: "US East Coast & Gulf of Mexico",
     latRange: [24, 47],

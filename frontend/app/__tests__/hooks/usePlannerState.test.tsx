@@ -14,6 +14,7 @@ import {
   planPassage,
   comparePassages,
 } from "../../../lib/services/passagePlanningService";
+import { analytics } from "@/lib/analytics";
 import {
   usePlannerState,
   combineDeparture,
@@ -48,7 +49,7 @@ jest.mock("../../contexts/SocketContext", () => ({
 }));
 
 jest.mock("@/lib/analytics", () => ({
-  analytics: { trackPassageCreated: jest.fn() },
+  analytics: { trackPassageCreated: jest.fn(), track: jest.fn() },
 }));
 
 jest.mock("../../lib/logger", () => ({
@@ -217,6 +218,61 @@ describe("usePlannerState handleSubmit — departure time", () => {
 
     expect(mockPlanPassage).not.toHaveBeenCalled();
     expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/invalid/i));
+  });
+});
+
+describe("usePlannerState handleSubmit — ROUTE_INFEASIBLE gating", () => {
+  it("fires toast.error and passage_infeasible (never success/passage_created) for an infeasible plan", async () => {
+    mockPlanPassage.mockResolvedValue({
+      ...analyzeResult(),
+      status: "ROUTE_INFEASIBLE",
+      routeFailure: { reason: "Route crosses 212 nm of land." },
+    });
+    const { result } = renderHook(() => usePlannerState());
+    fillForm(result, {
+      departureDate: new Date(Date.now() + 24 * 60 * 60 * 1000),
+    });
+
+    await act(async () => {
+      await result.current.handleSubmit();
+    });
+
+    // The plan still renders (banner + map need it) …
+    expect(result.current.passagePlan?.status).toBe("ROUTE_INFEASIBLE");
+    expect(result.current.loading).toBe(false);
+    // … but it is never celebrated or counted as a created passage.
+    expect(toast.error).toHaveBeenCalledWith(
+      expect.stringMatching(/not navigable/i),
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(analytics.trackPassageCreated).not.toHaveBeenCalled();
+    expect(analytics.track).toHaveBeenCalledWith(
+      "passage_infeasible",
+      expect.objectContaining({
+        departure_port: "Boston, MA",
+        destination_port: "Portland, ME",
+      }),
+    );
+  });
+
+  it("fires toast.success and trackPassageCreated for a feasible plan", async () => {
+    mockPlanPassage.mockResolvedValue({ ...analyzeResult(), status: "OK" });
+    const { result } = renderHook(() => usePlannerState());
+    fillForm(result, {
+      departureDate: new Date(Date.now() + 24 * 60 * 60 * 1000),
+    });
+
+    await act(async () => {
+      await result.current.handleSubmit();
+    });
+
+    expect(toast.success).toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(analytics.trackPassageCreated).toHaveBeenCalledTimes(1);
+    expect(analytics.track).not.toHaveBeenCalledWith(
+      "passage_infeasible",
+      expect.anything(),
+    );
   });
 });
 
