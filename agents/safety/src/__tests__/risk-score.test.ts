@@ -380,6 +380,99 @@ describe("computeRiskScore", () => {
     });
   });
 
+  describe("forecast-coverage cap (stint 6 / Invariant 2)", () => {
+    it("coverage 0.3 caps weather at marginal with the honest contributor, even with perfect covered-sample weather", () => {
+      const i = baseInput(); // covered samples are benign — weather would be "good"
+      i.weather.forecastCoverage = 0.3;
+      i.weather.firstBeyondIso = "2026-07-13T06:00:00Z";
+      const r = computeRiskScore(i);
+      const wx = r.breakdown.find((b) => b.category === "weather")!;
+      expect(wx.status).not.toBe("good"); // at BEST marginal
+      expect(wx.status).toBe("marginal");
+      expect(
+        wx.contributors.some((c) =>
+          /Forecast covers only 30% of the passage — conditions beyond 2026-07-13 are unknown, not calm\./.test(
+            c,
+          ),
+        ),
+      ).toBe(true);
+      // Marginal weather caps the verdict: never GO on a mostly-unknown passage.
+      expect(r.status).not.toBe("GO");
+      expect(["CAUTION", "NO-GO"]).toContain(r.status);
+    });
+
+    it("a good 3-day forecast on a 50-day passage must NOT yield GO", () => {
+      const i = baseInput();
+      i.passage.distanceNm = 7200;
+      i.passage.durationHr = 1200; // ~50 days
+      i.weather.forecastCoverage = 0.06; // 3 of 50 days covered
+      const r = computeRiskScore(i);
+      expect(r.status).not.toBe("GO");
+      const wx = r.breakdown.find((b) => b.category === "weather")!;
+      expect(wx.status).not.toBe("good");
+      expect(wx.contributors.some((c) => /unknown, not calm/.test(c))).toBe(
+        true,
+      );
+    });
+
+    it("missing firstBeyondIso falls back to a generic horizon phrase, never a fabricated date", () => {
+      const i = baseInput();
+      i.weather.forecastCoverage = 0.5;
+      const r = computeRiskScore(i);
+      const wx = r.breakdown.find((b) => b.category === "weather")!;
+      expect(
+        wx.contributors.some((c) =>
+          /Forecast covers only 50% of the passage — conditions beyond the forecast horizon are unknown, not calm\./.test(
+            c,
+          ),
+        ),
+      ).toBe(true);
+    });
+
+    it("the cap composes with adverse conditions — it never RAISES an already-bad weather score", () => {
+      const bad = baseInput();
+      bad.weather.maxGustKt = 27; // 90% of limit → heavy penalty on its own
+      bad.weather.minVisibilityNm = 0.8; // dangerously low (not hard-fail)
+      const uncapped = computeRiskScore(bad);
+      const uncappedWx = uncapped.breakdown.find(
+        (b) => b.category === "weather",
+      )!;
+
+      const capped = baseInput();
+      capped.weather.maxGustKt = 27;
+      capped.weather.minVisibilityNm = 0.8;
+      capped.weather.forecastCoverage = 0.3;
+      const r = computeRiskScore(capped);
+      const wx = r.breakdown.find((b) => b.category === "weather")!;
+      expect(wx.score).toBeLessThanOrEqual(uncappedWx.score);
+      expect(wx.status).not.toBe("good");
+    });
+
+    it("coverage 0.9 leaves scoring unchanged — no cap, no coverage contributor", () => {
+      const base = computeRiskScore(baseInput());
+      const i = baseInput();
+      i.weather.forecastCoverage = 0.9;
+      const r = computeRiskScore(i);
+      const wx = r.breakdown.find((b) => b.category === "weather")!;
+      const wxBase = base.breakdown.find((b) => b.category === "weather")!;
+      expect(wx.score).toBe(wxBase.score);
+      expect(wx.status).toBe("good");
+      expect(wx.contributors.some((c) => /Forecast covers only/.test(c))).toBe(
+        false,
+      );
+      expect(r.status).toBe("GO");
+    });
+
+    it("absent forecastCoverage keeps legacy endpoint-only behavior (GO)", () => {
+      const r = computeRiskScore(baseInput());
+      expect(r.status).toBe("GO");
+      const wx = r.breakdown.find((b) => b.category === "weather")!;
+      expect(wx.contributors.some((c) => /Forecast covers only/.test(c))).toBe(
+        false,
+      );
+    });
+  });
+
   describe("category bounds", () => {
     it("each category score is in [0, 100]", () => {
       const r = computeRiskScore(baseInput());

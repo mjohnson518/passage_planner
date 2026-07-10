@@ -28,6 +28,15 @@ import {
  */
 export const MAX_WEATHER_AGE_MS = 60 * 60 * 1000;
 
+/**
+ * get_route_weather limits: hard cap on sample points per call, the cell
+ * size (degrees) samples are deduplicated into (one provider fetch per
+ * cell), and the fetch-concurrency pool for unique cells.
+ */
+export const ROUTE_WEATHER_MAX_SAMPLES = 60;
+export const ROUTE_WEATHER_CELL_DEG = 0.5;
+export const ROUTE_WEATHER_FETCH_POOL = 4;
+
 export class StaleWeatherError extends Error {
   constructor(
     public readonly ageMinutes: number,
@@ -249,6 +258,44 @@ export class WeatherAgent extends BaseAgent {
             },
           },
           {
+            name: "get_route_weather",
+            description:
+              "Get time-aligned weather at route sample points (each sampled at its ETA). " +
+              "Every sample carries an explicit status: 'forecast' (real fetched data covers " +
+              "the ETA), 'beyond-horizon' (ETA past all provider data — conditions UNKNOWN, " +
+              "never fabricated), or 'unavailable' (fetch failed). Waves may end before wind " +
+              "(Open-Meteo waves ~10d vs wind 16d): then waveStatus='beyond-wave-horizon' and " +
+              "waveM is null, never 0.",
+            inputSchema: {
+              type: "object",
+              properties: {
+                samples: {
+                  type: "array",
+                  minItems: 1,
+                  maxItems: 60,
+                  items: {
+                    type: "object",
+                    properties: {
+                      lat: { type: "number", minimum: -90, maximum: 90 },
+                      lon: { type: "number", minimum: -180, maximum: 180 },
+                      etaIso: {
+                        type: "string",
+                        format: "date-time",
+                        description:
+                          "Estimated time of arrival at this point (ISO 8601)",
+                      },
+                    },
+                    required: ["lat", "lon", "etaIso"],
+                  },
+                  description:
+                    "Route sample points with per-point ETAs (max 60). Points are " +
+                    "deduplicated into 0.5° cells so nearby samples share one fetch.",
+                },
+              },
+              required: ["samples"],
+            },
+          },
+          {
             name: "health",
             description:
               "Check the health status of the Weather Agent and its dependencies",
@@ -281,6 +328,9 @@ export class WeatherAgent extends BaseAgent {
 
           case "get_route_wind_field":
             return await this.getRouteWindField(args);
+
+          case "get_route_weather":
+            return await this.getRouteWeather(args);
 
           case "health":
             return await this.checkHealth();
@@ -915,6 +965,342 @@ export class WeatherAgent extends BaseAgent {
   }
 
   /**
+   * get_route_weather — time-aligned weather at route sample points.
+   * (SAFETY CRITICAL — ocean-routing remediation §2.4 / Phase 4)
+   *
+   * Every sample is indexed to ITS OWN ETA hour, and the answer is honest
+   * about coverage (Invariant 2: never present forecast-grade confidence
+   * beyond the horizon):
+   * - 'forecast'        — the ETA hour exists in real fetched data.
+   * - 'beyond-horizon'  — the ETA is past ALL provider data. No numbers are
+   *                       fabricated; the sample carries only horizonEndIso.
+   * - 'unavailable'     — the fetch for this sample's cell failed (or came
+   *                       back stale). Fail-honest, never fail-calm.
+   * Waves can end before wind (Open-Meteo waves ~10d vs wind 16d): then
+   * waveStatus='beyond-wave-horizon' and waveM is null — NEVER 0, because a
+   * fabricated flat-calm sea state is a life-safety hazard.
+   */
+  private async getRouteWeather(args: any): Promise<any> {
+    try {
+      const samples = this.validateRouteWeatherSamples(args?.samples);
+
+      // Horizon request sized to the LAST arrival, clamped to the same 3..16
+      // day window the planner uses (Open-Meteo max 16d; NOAA self-caps ~7d).
+      const nowMs = Date.now();
+      const maxEtaMs = Math.max(...samples.map((s) => s.etaMs));
+      const days = Math.min(
+        16,
+        Math.max(3, Math.ceil((maxEtaMs - nowMs) / (24 * 3600_000))),
+      );
+
+      // Dedup samples into 0.5° cells — nearby samples share one fetch, and
+      // the provider caches (1h TTL) make repeat plans cheap.
+      const cellKey = (lat: number, lon: number) =>
+        `${(Math.round(lat / ROUTE_WEATHER_CELL_DEG) * ROUTE_WEATHER_CELL_DEG).toFixed(1)},` +
+        `${(Math.round(lon / ROUTE_WEATHER_CELL_DEG) * ROUTE_WEATHER_CELL_DEG).toFixed(1)}`;
+      const cells = new Map<string, { lat: number; lon: number }>();
+      for (const s of samples) {
+        const key = cellKey(s.lat, s.lon);
+        if (!cells.has(key)) {
+          cells.set(key, {
+            lat:
+              Math.round(s.lat / ROUTE_WEATHER_CELL_DEG) *
+              ROUTE_WEATHER_CELL_DEG,
+            lon:
+              Math.round(s.lon / ROUTE_WEATHER_CELL_DEG) *
+              ROUTE_WEATHER_CELL_DEG,
+          });
+        }
+      }
+
+      // Fetch unique cells with a small concurrency pool. Per-cell failures
+      // degrade THAT cell's samples to 'unavailable' — they never sink the
+      // whole tool call, and they are never papered over as calm.
+      const cellEntries = [...cells.entries()];
+      const cellResults = new Map<string, { forecast?: any; error?: string }>();
+      let next = 0;
+      const workers = Array.from(
+        { length: Math.min(ROUTE_WEATHER_FETCH_POOL, cellEntries.length) },
+        async () => {
+          while (next < cellEntries.length) {
+            const [key, cell] = cellEntries[next++];
+            try {
+              const forecast = await this.weatherService.getMarineForecast(
+                cell.lat,
+                cell.lon,
+                days,
+              );
+              // SAFETY: a stale forecast must not masquerade as coverage.
+              assertWeatherFresh(forecast.fetchedAt ?? forecast.issuedAt);
+              cellResults.set(key, { forecast });
+            } catch (error) {
+              this.logger.warn(
+                { error, cell, days },
+                "get_route_weather: cell fetch failed — samples in this cell are 'unavailable'",
+              );
+              cellResults.set(key, {
+                error: error instanceof Error ? error.message : "fetch_failed",
+              });
+            }
+          }
+        },
+      );
+      await Promise.all(workers);
+
+      const outSamples = samples.map((s) => {
+        const cell = cellResults.get(cellKey(s.lat, s.lon));
+        if (!cell?.forecast) {
+          return {
+            lat: s.lat,
+            lon: s.lon,
+            etaIso: s.etaIso,
+            status: "unavailable" as const,
+          };
+        }
+        return this.deriveRouteWeatherSample(s, cell.forecast);
+      });
+
+      // Coverage — time-weighted: a leg interval only counts as covered when
+      // BOTH endpoints are 'forecast' (conservative — a leg that ends beyond
+      // the horizon is not a covered leg).
+      let totalMs = 0;
+      let coveredMs = 0;
+      for (let i = 0; i + 1 < samples.length; i++) {
+        const span = Math.max(0, samples[i + 1].etaMs - samples[i].etaMs);
+        totalMs += span;
+        if (
+          outSamples[i].status === "forecast" &&
+          outSamples[i + 1].status === "forecast"
+        ) {
+          coveredMs += span;
+        }
+      }
+      const fraction =
+        totalMs > 0
+          ? coveredMs / totalMs
+          : outSamples.every((o) => o.status === "forecast")
+            ? 1
+            : 0;
+      const firstBeyond = outSamples.find((o) => o.status !== "forecast");
+      const coverage: { fraction: number; firstBeyondIso?: string } = {
+        fraction,
+      };
+      if (firstBeyond) coverage.firstBeyondIso = firstBeyond.etaIso;
+
+      const covered = outSamples.filter((o) => o.status === "forecast").length;
+      const summary =
+        `Route weather: ${covered}/${outSamples.length} sample(s) covered by real forecast data ` +
+        `(time-weighted coverage ${(fraction * 100).toFixed(0)}%).` +
+        (coverage.firstBeyondIso
+          ? ` No forecast from ${coverage.firstBeyondIso} onward — conditions there are UNKNOWN, not calm.`
+          : "");
+
+      return {
+        content: [
+          { type: "text", text: summary },
+          { type: "data", data: { samples: outSamples, coverage } },
+        ],
+        metadata: {
+          requestedDays: days,
+          sampleCount: outSamples.length,
+          uniqueCells: cellEntries.length,
+        },
+      };
+    } catch (error) {
+      const mcpError = toMCPError(error);
+      this.logger.error(
+        { error: mcpError.toJSON() },
+        "Failed to get route weather",
+      );
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Unable to retrieve route weather: ${mcpError.message}`,
+          },
+        ],
+        isError: true,
+        errorCode: mcpError.code,
+        retryable: mcpError.retryable,
+      };
+    }
+  }
+
+  /**
+   * Strict input validation for get_route_weather (Zod-equivalent, matching
+   * the agent's existing handler-side validation style).
+   */
+  private validateRouteWeatherSamples(
+    raw: any,
+  ): Array<{ lat: number; lon: number; etaIso: string; etaMs: number }> {
+    if (!Array.isArray(raw) || raw.length === 0) {
+      throw new ValidationError(
+        "samples is required and must be a non-empty array",
+        "samples",
+        raw,
+      );
+    }
+    if (raw.length > ROUTE_WEATHER_MAX_SAMPLES) {
+      throw new ValidationError(
+        `samples exceeds the maximum of ${ROUTE_WEATHER_MAX_SAMPLES} (got ${raw.length}). ` +
+          "Thin the route sampling before calling get_route_weather.",
+        "samples",
+        raw.length,
+      );
+    }
+    return raw.map((s: any, i: number) => {
+      if (
+        typeof s?.lat !== "number" ||
+        typeof s?.lon !== "number" ||
+        !Number.isFinite(s.lat) ||
+        !Number.isFinite(s.lon)
+      ) {
+        throw new ValidationError(
+          `samples[${i}] lat/lon must be finite numbers`,
+          "samples.latlon",
+          s,
+        );
+      }
+      ValidationError.validateCoordinates(s.lat, s.lon);
+      if (typeof s?.etaIso !== "string") {
+        throw new ValidationError(
+          `samples[${i}].etaIso is required and must be an ISO 8601 string`,
+          "samples.etaIso",
+          s?.etaIso,
+        );
+      }
+      const etaMs = new Date(s.etaIso).getTime();
+      if (!Number.isFinite(etaMs)) {
+        throw new ValidationError(
+          `samples[${i}].etaIso is not a parseable date: ${s.etaIso}`,
+          "samples.etaIso",
+          s.etaIso,
+        );
+      }
+      return { lat: s.lat, lon: s.lon, etaIso: s.etaIso, etaMs };
+    });
+  }
+
+  /**
+   * Index one sample's ETA into a fetched forecast:
+   * - wind horizon = the last real data hour (last wind entry / period end);
+   * - ETA within it ⇒ 'forecast' with the NEAREST wind entry (NOAA's 12h
+   *   periods map to the nearest period; hourly providers to the nearest hour);
+   * - waves respect their own, shorter horizon — beyond it waveM is null
+   *   with waveStatus 'beyond-wave-horizon' (existing finite-gating: wave
+   *   entries only exist where the wave model had real values).
+   */
+  private deriveRouteWeatherSample(
+    sample: { lat: number; lon: number; etaIso: string; etaMs: number },
+    forecast: any,
+  ): any {
+    const windEntries: any[] = (forecast.windData || []).filter((w: any) =>
+      Number.isFinite(new Date(w.time).getTime()),
+    );
+    const periods: any[] = forecast.periods || [];
+
+    let horizonEndMs = -Infinity;
+    for (const w of windEntries) {
+      horizonEndMs = Math.max(horizonEndMs, new Date(w.time).getTime());
+    }
+    for (const p of periods) {
+      const endMs = new Date(p.endTime ?? p.startTime).getTime();
+      if (Number.isFinite(endMs)) horizonEndMs = Math.max(horizonEndMs, endMs);
+    }
+
+    const base = {
+      lat: sample.lat,
+      lon: sample.lon,
+      etaIso: sample.etaIso,
+    };
+
+    if (!Number.isFinite(horizonEndMs) || horizonEndMs === -Infinity) {
+      // Provider answered but with no usable time series — that is not
+      // coverage. Fail-honest rather than claiming 'forecast'.
+      return { ...base, status: "unavailable" as const };
+    }
+
+    const horizonEndIso = new Date(horizonEndMs).toISOString();
+    const fetchedAt = forecast.fetchedAt
+      ? new Date(forecast.fetchedAt).toISOString()
+      : undefined;
+    const source = this.forecastSourceTag(forecast);
+
+    if (sample.etaMs > horizonEndMs) {
+      return {
+        ...base,
+        status: "beyond-horizon" as const,
+        ...(source ? { source } : {}),
+        ...(fetchedAt ? { fetchedAt } : {}),
+        horizonEndIso,
+      };
+    }
+
+    // Nearest wind entry to the ETA (never fabricate: only real entries).
+    let windKt: number | undefined;
+    let gustKt: number | undefined;
+    let bestDelta = Infinity;
+    for (const w of windEntries) {
+      const delta = Math.abs(new Date(w.time).getTime() - sample.etaMs);
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        windKt = Number.isFinite(w.speed) ? w.speed : undefined;
+        gustKt = Number.isFinite(w.gusts) ? w.gusts : undefined;
+      }
+    }
+
+    // Waves: own horizon. Entries are finite-gated at parse time, so the
+    // last entry's time IS the wave-model horizon at this point.
+    const waveEntries: any[] = (forecast.waveHeight || []).filter(
+      (w: any) =>
+        Number.isFinite(new Date(w.time).getTime()) &&
+        Number.isFinite(w.height),
+    );
+    let waveHorizonMs = -Infinity;
+    for (const w of waveEntries) {
+      waveHorizonMs = Math.max(waveHorizonMs, new Date(w.time).getTime());
+    }
+
+    let waveM: number | null = null;
+    let waveStatus: "forecast" | "beyond-wave-horizon" = "beyond-wave-horizon";
+    if (sample.etaMs <= waveHorizonMs) {
+      let bestWaveDelta = Infinity;
+      for (const w of waveEntries) {
+        const delta = Math.abs(new Date(w.time).getTime() - sample.etaMs);
+        if (delta < bestWaveDelta) {
+          bestWaveDelta = delta;
+          waveM = w.height;
+        }
+      }
+      waveStatus = "forecast";
+    }
+
+    return {
+      ...base,
+      status: "forecast" as const,
+      ...(windKt !== undefined ? { windKt } : {}),
+      ...(gustKt !== undefined ? { gustKt } : {}),
+      waveM,
+      waveStatus,
+      ...(source ? { source } : {}),
+      ...(fetchedAt ? { fetchedAt } : {}),
+      horizonEndIso,
+    };
+  }
+
+  /**
+   * Provider identity from GlobalWeatherService's provenance annotation
+   * (`Source: NOAA` / `Source: OpenMeteo` / `Source: OpenMeteo (NOAA fallback)`).
+   */
+  private forecastSourceTag(forecast: any): "noaa" | "openmeteo" | undefined {
+    const tag = (forecast?.dataWarnings || []).find(
+      (w: any) => typeof w === "string" && w.startsWith("Source: "),
+    );
+    if (!tag) return undefined;
+    return tag.includes("OpenMeteo") ? "openmeteo" : "noaa";
+  }
+
+  /**
    * Public method to call tools directly (for orchestrator)
    */
   public async callTool(toolName: string, args: any): Promise<any> {
@@ -930,6 +1316,8 @@ export class WeatherAgent extends BaseAgent {
         return await this.getBuoyWaveData(args);
       case "get_route_wind_field":
         return await this.getRouteWindField(args);
+      case "get_route_weather":
+        return await this.getRouteWeather(args);
       case "health":
         return await this.checkHealth();
       default:

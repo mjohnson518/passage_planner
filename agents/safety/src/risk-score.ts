@@ -85,6 +85,17 @@ export interface RiskInput {
     minVisibilityNm?: number;
     issuedAt?: string | Date;
     available: boolean;
+    /** SHARED CONTRACT (stint 6, plan.routeWeather.coverage.fraction):
+     *  time-weighted fraction (0..1) of the passage whose per-waypoint ETAs
+     *  fall inside real fetched forecast data. Invariant 2: hours beyond the
+     *  forecast horizon are UNKNOWN, not calm — coverage < 0.8 caps the
+     *  weather category at "marginal" (CAUTION-driving). Omitted ⇒ legacy
+     *  endpoint-only behavior, no cap. */
+    forecastCoverage?: number;
+    /** plan.routeWeather.coverage.firstBeyondIso — the first sample ETA past
+     *  all provider forecast data; named in the coverage contributor so the
+     *  mariner knows WHEN the forecast goes dark. */
+    firstBeyondIso?: string;
   };
   depth: {
     /** Minimum VERIFIED under-keel clearance along the route, in feet.
@@ -154,6 +165,14 @@ const MIN_CLEARANCE_FRAC = 0.2;
 const MIN_CLEARANCE_ABS_FT = 2.0;
 const MIN_CREW_FOR_OVERNIGHT = 2;
 const OVERNIGHT_DURATION_HR = 12;
+// Forecast-coverage cap (stint 6 / Invariant 2): below this fraction of the
+// passage covered by real forecast data, the weather category can be at BEST
+// "marginal" — a perfect 3-day forecast says nothing about day 40 of a 50-day
+// passage, and GO requires every category to be affirmatively good.
+const FORECAST_COVERAGE_GOOD_MIN = 0.8;
+// Score ceiling applied under the cap — inside the "marginal" band (50..74)
+// so score and status stay coherent. Worse signals can still drag it lower.
+const FORECAST_COVERAGE_CAP_SCORE = 70;
 
 const DISCLAIMERS: string[] = [
   "This is decision support, not a decision. The captain retains final authority.",
@@ -407,6 +426,27 @@ function scoreWeather(
     );
   }
 
+  // Forecast-coverage cap (stint 6 / Invariant 2: never present forecast-grade
+  // confidence beyond the horizon). The wind/wave/vis penalties above only
+  // describe the COVERED samples; when real forecast data covers < 80% of the
+  // passage, the remaining hours are unknown — not calm — so this category is
+  // capped at "marginal" regardless of how benign the covered window looks.
+  // The cap COMPOSES with the scoring above (Math.min): it never raises a
+  // score that adverse conditions already dragged lower.
+  const coverage = input.weather.forecastCoverage;
+  if (
+    typeof coverage === "number" &&
+    Number.isFinite(coverage) &&
+    coverage < FORECAST_COVERAGE_GOOD_MIN
+  ) {
+    const coveragePct = Math.round(Math.max(0, Math.min(1, coverage)) * 100);
+    const beyondDate = formatForecastEndDate(input.weather.firstBeyondIso);
+    contributors.push(
+      `Forecast covers only ${coveragePct}% of the passage — conditions beyond ${beyondDate} are unknown, not calm.`,
+    );
+    score = Math.min(score, FORECAST_COVERAGE_CAP_SCORE);
+  }
+
   score = Math.max(0, Math.min(100, score));
   return {
     category: "weather",
@@ -415,6 +455,19 @@ function scoreWeather(
     status: scoreToStatus(score),
     contributors,
   };
+}
+
+/** Human-readable date the forecast goes dark, for the coverage contributor.
+ *  Falls back to a generic phrase when the ISO stamp is absent/unparsable —
+ *  never fabricates a date. */
+function formatForecastEndDate(firstBeyondIso?: string): string {
+  if (firstBeyondIso) {
+    const d = new Date(firstBeyondIso);
+    if (Number.isFinite(d.getTime())) {
+      return d.toISOString().slice(0, 10);
+    }
+  }
+  return "the forecast horizon";
 }
 
 function scoreDepth(

@@ -9,6 +9,7 @@ import { RouteAdjustmentNote } from "./RouteAdjustmentNote";
 import { SafetyDecisionCard } from "./SafetyDecisionCard";
 import { RouteSummaryCard } from "./RouteSummaryCard";
 import { WeatherResultsCard } from "./WeatherResultsCard";
+import { RouteWeatherTimeline } from "./RouteWeatherTimeline";
 import { TidalResultsCard } from "./TidalResultsCard";
 import { NavigationWarningsCard } from "./NavigationWarningsCard";
 import { SafetyAnalysisCard } from "./SafetyAnalysisCard";
@@ -125,6 +126,13 @@ export function PlannerResults({
           departureLabel={formData.departure}
           destinationLabel={formData.destination}
         />
+
+        {/* Time-aligned weather along the route (stint 6). Suppressed when
+            infeasible — a per-ETA weather timeline for a route that crosses
+            land reads as usable navigation data. */}
+        {!routeInfeasible && passagePlan.routeWeather && (
+          <RouteWeatherTimeline routeWeather={passagePlan.routeWeather} />
+        )}
 
         {/* Tidal Data */}
         <TidalResultsCard passagePlan={passagePlan} />

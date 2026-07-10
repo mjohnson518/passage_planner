@@ -149,6 +149,13 @@ export class SafetyAgent {
             },
             departure_time: { type: "string", format: "date-time" },
             vessel_draft: { type: "number" },
+            maxAbsLatDeg: {
+              type: "number",
+              description:
+                "Route-agent hint: maximum absolute latitude (degrees) reached by the full " +
+                "great-circle track, including arc apexes between waypoints. Used for the " +
+                "high-latitude ice advisory; derived from waypoints when absent.",
+            },
           },
           required: ["route"],
         },
@@ -589,7 +596,13 @@ export class SafetyAgent {
   }
 
   private async checkRouteSafety(args: any, requestId: string): Promise<any> {
-    const { route, departure_time, vessel_draft, crew_experience } = args;
+    const {
+      route,
+      departure_time,
+      vessel_draft,
+      crew_experience,
+      maxAbsLatDeg,
+    } = args;
 
     // Validate required parameters
     if (!route || !Array.isArray(route) || route.length === 0) {
@@ -669,6 +682,101 @@ export class SafetyAgent {
         area.type === "military" ? "high" : "moderate",
         area.name,
       );
+    }
+
+    // ── High-latitude ice advisory ──────────────────────────────────────────
+    // SAFETY: this planner does NOT model sea-ice coverage. Any track that
+    // reaches |lat| >= 60° (either hemisphere) gets a prominent advisory —
+    // at most one per hemisphere — naming the extreme latitude and its
+    // approximate position. Deliberately NOT a hard fail: a Baltic or Alaska
+    // summer passage is legitimate, but the mariner must consult real ice
+    // charts (NIC/NSIDC) because we cannot.
+    const ICE_ADVISORY_LAT_DEG = 60;
+    const hintAbsLat =
+      typeof maxAbsLatDeg === "number" &&
+      Number.isFinite(maxAbsLatDeg) &&
+      Math.abs(maxAbsLatDeg) <= 90
+        ? Math.abs(maxAbsLatDeg)
+        : null;
+
+    // Poleward-most waypoint in each hemisphere (null when the route never
+    // enters that hemisphere). Exactly-0 latitude (equator) needs no advisory.
+    let northExtreme: { latitude: number; longitude: number } | null = null;
+    let southExtreme: { latitude: number; longitude: number } | null = null;
+    for (const wp of route) {
+      if (
+        wp.latitude > 0 &&
+        (northExtreme === null || wp.latitude > northExtreme.latitude)
+      ) {
+        northExtreme = wp;
+      }
+      if (
+        wp.latitude < 0 &&
+        (southExtreme === null || wp.latitude < southExtreme.latitude)
+      ) {
+        southExtreme = wp;
+      }
+    }
+
+    // Peak |lat| per hemisphere. The route agent's maxAbsLatDeg hint captures
+    // great-circle arc apexes BETWEEN waypoints (an apex always lies poleward
+    // of its segment endpoints), so attribute the hint to the hemisphere whose
+    // waypoints already reach furthest poleward — and never let the hint LOWER
+    // a waypoint-derived peak.
+    let northPeakLat = northExtreme ? northExtreme.latitude : null;
+    let southPeakAbsLat = southExtreme ? -southExtreme.latitude : null;
+    if (hintAbsLat !== null) {
+      const northAbs = northPeakLat ?? -Infinity;
+      const southAbs = southPeakAbsLat ?? -Infinity;
+      if (northExtreme && northAbs >= southAbs) {
+        northPeakLat = Math.max(northAbs, hintAbsLat);
+      } else if (southExtreme) {
+        southPeakAbsLat = Math.max(southAbs, hintAbsLat);
+      }
+    }
+
+    const pushIceAdvisory = (
+      peakAbsLat: number,
+      hemisphere: "N" | "S",
+      near: { latitude: number; longitude: number },
+    ) => {
+      warnings.push({
+        id: uuidv4(),
+        type: "ice_high_latitude",
+        location: near,
+        description:
+          `⚠️ HIGH-LATITUDE ROUTE: track reaches ${peakAbsLat.toFixed(1)}°${hemisphere} ` +
+          `(near ${near.latitude.toFixed(1)}°, ${near.longitude.toFixed(1)}°) — ` +
+          `seasonal sea ice, icing, and extreme conditions possible; this planner ` +
+          `does NOT model ice coverage. Verify current ice charts (NIC/NSIDC) and ` +
+          `consider a lower-latitude route.`,
+        severity: "high",
+        issued: new Date().toISOString(),
+        source: "SafetyAgent",
+      });
+      this.auditLogger.logHazardDetected(
+        requestId,
+        undefined,
+        "ice_high_latitude",
+        near,
+        "high",
+        `High-latitude route: track reaches ${peakAbsLat.toFixed(1)}°${hemisphere} — ice coverage not modeled`,
+      );
+    };
+
+    if (
+      northExtreme !== null &&
+      northPeakLat !== null &&
+      northPeakLat >= ICE_ADVISORY_LAT_DEG
+    ) {
+      pushIceAdvisory(northPeakLat, "N", northExtreme);
+    }
+    if (
+      southExtreme !== null &&
+      southPeakAbsLat !== null &&
+      southPeakAbsLat >= ICE_ADVISORY_LAT_DEG
+    ) {
+      pushIceAdvisory(southPeakAbsLat, "S", southExtreme);
     }
 
     // SAFETY: Helper to check depth at a single lat/lon point

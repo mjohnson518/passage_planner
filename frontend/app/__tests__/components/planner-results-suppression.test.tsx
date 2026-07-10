@@ -33,6 +33,9 @@ jest.mock("../../planner/_components/RouteSummaryCard", () => ({
 jest.mock("../../planner/_components/WeatherResultsCard", () => ({
   WeatherResultsCard: () => <div data-testid="stub-weather" />,
 }));
+jest.mock("../../planner/_components/RouteWeatherTimeline", () => ({
+  RouteWeatherTimeline: () => <div data-testid="stub-route-weather" />,
+}));
 jest.mock("../../planner/_components/TidalResultsCard", () => ({
   TidalResultsCard: () => <div data-testid="stub-tidal" />,
 }));
@@ -147,6 +150,47 @@ describe("PlannerResults — ROUTE_INFEASIBLE suppression", () => {
       "data-suppress-actions",
       "false",
     );
+  });
+});
+
+describe("PlannerResults — route weather timeline gating", () => {
+  const routeWeather = {
+    samples: [
+      {
+        lat: 42.0,
+        lon: -70.0,
+        etaIso: "2026-07-10T12:00:00Z",
+        legIndex: 0,
+        status: "forecast" as const,
+        windKt: 12,
+      },
+    ],
+    coverage: { fraction: 1 },
+    worstCase: { maxWindKt: 12, basis: "covered-samples-only" as const },
+  };
+
+  it("renders the timeline when routeWeather is present on a normal plan", () => {
+    renderResults(planWith({ status: "OK", routeWeather }));
+    expect(screen.getByTestId("stub-route-weather")).toBeInTheDocument();
+  });
+
+  it("renders no timeline when routeWeather is absent", () => {
+    renderResults(planWith({ status: "OK" }));
+    expect(screen.queryByTestId("stub-route-weather")).not.toBeInTheDocument();
+  });
+
+  it("suppresses the timeline on ROUTE_INFEASIBLE even when routeWeather is present", () => {
+    renderResults(
+      planWith({
+        status: "ROUTE_INFEASIBLE",
+        routeFailure: { reason: "Route crosses land." },
+        routeWeather,
+      }),
+    );
+    expect(screen.queryByTestId("stub-route-weather")).not.toBeInTheDocument();
+    expect(
+      screen.getByTestId("planner-route-infeasible-banner"),
+    ).toBeInTheDocument();
   });
 });
 

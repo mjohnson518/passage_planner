@@ -161,6 +161,61 @@ export interface RouteAdjustment {
   note: string;
 }
 
+/**
+ * One time-aligned weather sample along the route (stint 6 contract —
+ * weather agent `get_route_weather`, surfaced by the orchestrator as
+ * `plan.routeWeather`).
+ *
+ * Honesty invariant: `beyond-horizon` means NO forecast exists for this
+ * sample's ETA — it must never be rendered as calm/zero conditions.
+ */
+export interface RouteWeatherSample {
+  lat: number;
+  lon: number;
+  /** ETA at this point (ISO-8601), chained from departure time. */
+  etaIso: string;
+  /** Index of the route leg this sample falls on. */
+  legIndex: number;
+  /**
+   * forecast — the ETA hour exists in real fetched provider data.
+   * beyond-horizon — ETA is past ALL provider data (no forecast; UNKNOWN).
+   * unavailable — the fetch failed for this point (fail-honest).
+   */
+  status: "forecast" | "beyond-horizon" | "unavailable";
+  windKt?: number;
+  gustKt?: number;
+  /** Wave height in metres. null when beyond the wave horizon — NEVER 0. */
+  waveM?: number | null;
+  /** Waves have a shorter horizon (~10d) than wind (~16d): a sample can be
+   *  wind-covered but wave-blind. */
+  waveStatus?: "forecast" | "beyond-wave-horizon";
+  source?: "noaa" | "openmeteo";
+  /** When the provider data backing this sample was fetched (ISO-8601). */
+  fetchedAt?: string;
+  /** Last forecast hour available at this point (ISO-8601). */
+  horizonEndIso?: string;
+}
+
+/** Time-aligned route weather block on the plan response. */
+export interface RouteWeather {
+  samples: RouteWeatherSample[];
+  coverage: {
+    /** 0..1, time-weighted by sample — share of the passage with real
+     *  forecast data. */
+    fraction: number;
+    /** ETA of the first sample past the forecast horizon (ISO-8601). */
+    firstBeyondIso?: string;
+  };
+  /** Worst-case over COVERED samples only — beyond-horizon samples are
+   *  unknown, not calm, and are deliberately excluded. */
+  worstCase: {
+    maxWindKt?: number;
+    maxGustKt?: number;
+    maxWaveM?: number;
+    basis: "covered-samples-only";
+  };
+}
+
 export interface CoverageDisclaimer {
   outOfCoveragePoint: { lat: number; lon: number; label?: string };
   departureRegion: string | null;
@@ -330,6 +385,10 @@ export interface PassagePlanningResponse {
       vesselDraftConsidered: boolean;
     };
   };
+  /** Time-aligned weather samples along the route with explicit forecast
+   *  coverage — beyond-horizon samples are UNKNOWN, never rendered as calm.
+   *  Absent when the route-weather fetch was not performed. */
+  routeWeather?: RouteWeather | null;
   /** Honest scoping payload — present when route exits validated coverage */
   coverageDisclaimer?: CoverageDisclaimer | null;
   port: {

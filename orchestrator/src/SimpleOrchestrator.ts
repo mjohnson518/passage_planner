@@ -86,6 +86,11 @@ import {
   buildRouteAdjustmentFailedWarning,
   extractSamplingWaypoints,
   mapRouteWaypointsForWire,
+  buildRouteWeatherSamples,
+  assembleRouteWeatherBlock,
+  buildForecastHorizonWarning,
+  foldRouteWeatherForRisk,
+  ROUTE_WEATHER_SAMPLING_UNAVAILABLE_WARNING,
   REPAIR_SIMPLIFY_TOLERANCE_NM,
   isInlandEndpointError,
   INLAND_ENDPOINT_ERROR_CODE,
@@ -93,6 +98,7 @@ import {
   type CompareCandidate,
   type LandCheckResult,
   type RouteFailure,
+  type RouteWeatherBlock,
 } from "./services/planning-helpers";
 import { LandQueryService } from "./services/LandQueryService";
 import * as crypto from "crypto";
@@ -1160,6 +1166,49 @@ export class SimpleOrchestrator {
         );
       }
 
+      // Stint 6 (§2.4 / Phase 4) — time-aligned along-route weather. Needs
+      // the FINAL route (per-waypoint ETAs, post verify-and-repair), so it
+      // runs after the parallel fan-out. Kicked off HERE so it overlaps the
+      // two-pass safety check below; awaited right after it. Its own race
+      // + .catch: failure ⇒ plan.routeWeather absent + honest warning
+      // (never fabricated coverage, never a blocked plan).
+      //
+      // Timeout is 3x the per-agent budget: on ocean-crossing routes, cells
+      // where NOAA answers 500 (e.g. Baja) burn ~20 s of client retries
+      // before GlobalWeatherService falls back to Open-Meteo, and several
+      // such cells share the fetch pool — a 30 s race was observed (live,
+      // Lisbon→LA 2026-07-10) to drop the WHOLE routeWeather block that
+      // finished successfully seconds later. Coverage honesty is worth the
+      // wait; the call overlaps the two-pass safety check regardless.
+      const routeWeatherTimeoutMs = agentTimeout * 3;
+      const routeWeatherSamplePoints = routeInfeasible
+        ? []
+        : buildRouteWeatherSamples(routeData?.waypoints);
+      const routeWeatherPromise: Promise<any> =
+        routeWeatherSamplePoints.length >= 2
+          ? Promise.race([
+              this.agents["weather"].callTool("get_route_weather", {
+                samples: routeWeatherSamplePoints.map((s) => ({
+                  lat: s.lat,
+                  lon: s.lon,
+                  etaIso: s.etaIso,
+                })),
+              }),
+              new Promise((_, reject) =>
+                setTimeout(
+                  () => reject(new Error("Route weather fetch timeout")),
+                  routeWeatherTimeoutMs,
+                ),
+              ),
+            ]).catch((error) => {
+              logger.warn(
+                { error, planningId },
+                "Along-route weather fetch failed — plan ships without routeWeather (honest warning added)",
+              );
+              return null;
+            })
+          : Promise.resolve(null);
+
       // Two-pass safety: if route agent produced intermediate waypoints, re-run safety
       // with the full waypoint list (initial safety check only had departure + destination).
       // Skipped for infeasible routes — no point depth-checking a track that
@@ -1183,6 +1232,13 @@ export class SimpleOrchestrator {
                 request.departure.time || new Date().toISOString(),
               vessel_draft: request.vessel?.draft || 6,
               crew_experience: request.vessel?.crewExperience,
+              // Stint 6 — route agent's peak |latitude| over the FULL
+              // polyline (incl. engine-interpolated points the capped
+              // waypoint list may omit). Task D's ice advisory uses this
+              // hint; it can only RAISE the waypoint-derived peak.
+              ...(Number.isFinite(routeData?.maxAbsLatDeg)
+                ? { maxAbsLatDeg: routeData.maxAbsLatDeg }
+                : {}),
             }),
             new Promise((_, reject) =>
               setTimeout(
@@ -1201,6 +1257,37 @@ export class SimpleOrchestrator {
             { error, planningId },
             "Full-route safety check failed — using initial result",
           );
+        }
+      }
+
+      // Stint 6 — assemble plan.routeWeather from the along-route weather
+      // fetch kicked off above. Fail-honest: any failure (tool error,
+      // timeout, unusable route ETAs) leaves routeWeather null and adds the
+      // sampling-unavailable warning; partial coverage adds the forecast-
+      // horizon line (INFO ≥80%, ⚠️ below). Suppressed on ROUTE_INFEASIBLE
+      // — along-route weather on a track that cannot be sailed is noise.
+      const routeWeatherResult = await routeWeatherPromise;
+      const routeWeather: RouteWeatherBlock | null = assembleRouteWeatherBlock(
+        routeWeatherSamplePoints,
+        routeWeatherResult,
+      );
+      const routeWeatherWarnings: string[] = [];
+      if (!routeInfeasible) {
+        if (routeWeather) {
+          const horizonWarning = buildForecastHorizonWarning(routeWeather);
+          if (horizonWarning) routeWeatherWarnings.push(horizonWarning);
+          logger.info(
+            {
+              planningId,
+              sampleCount: routeWeather.samples.length,
+              coverageFraction: routeWeather.coverage.fraction,
+              firstBeyondIso: routeWeather.coverage.firstBeyondIso,
+              worstCase: routeWeather.worstCase,
+            },
+            "Along-route weather sampled (time-aligned)",
+          );
+        } else {
+          routeWeatherWarnings.push(ROUTE_WEATHER_SAMPLING_UNAVAILABLE_WARNING);
         }
       }
 
@@ -1559,6 +1646,12 @@ export class SimpleOrchestrator {
         // P0.4 — fuel/water reserve model (SHARED CONTRACT consumed by the
         // risk score's reserves category). null when tankage fields absent.
         fuelWater,
+        // Stint 6 — time-aligned along-route weather (SHARED CONTRACT:
+        // consumed by the risk score's forecastCoverage cap / worst-case
+        // fold and the frontend RouteWeatherTimeline). null when sampling
+        // was unavailable (honest warning in summary.warnings) or the plan
+        // is ROUTE_INFEASIBLE.
+        routeWeather,
         // Watch schedule for crew management
         watchSchedule,
         // Weather-optimized route (isochrone algorithm)
@@ -1617,6 +1710,7 @@ export class SimpleOrchestrator {
             ...freshnessWarnings,
             ...weatherWarnings,
             ...weatherAggregation.warnings,
+            ...routeWeatherWarnings, // ⏳ forecast-horizon coverage / sampling unavailable
             ...tidalWarnings,
             ...tideHorizonWarnings,
             ...currentAdjustment.currentWarnings,
@@ -2854,16 +2948,27 @@ export class SimpleOrchestrator {
     }
 
     const M_TO_FT = 3.28084;
-    // Worst-case across departure + arrival per safety doctrine.
-    const maxWind = Math.max(depMetrics.maxWindKt, arrMetrics.maxWindKt);
+    // Stint 6 — fold plan.routeWeather's worst case (COVERED samples only;
+    // beyond-horizon hours are unknown, not calm) plus its coverage fields
+    // into the risk input. Absent routeWeather ⇒ {} ⇒ legacy behavior.
+    const routeWeatherFold = foldRouteWeatherForRisk(plan?.routeWeather);
+    // Worst-case across departure + arrival + covered route samples per
+    // safety doctrine (Math.max — worst of endpoints AND along-route).
+    const maxWind = Math.max(
+      depMetrics.maxWindKt,
+      arrMetrics.maxWindKt,
+      numOr(routeWeatherFold.maxWindKt, 0),
+    );
     const maxGust = Math.max(
       depMetrics.maxGustKt,
       arrMetrics.maxGustKt,
+      numOr(routeWeatherFold.maxGustKt, 0),
       maxWind * 1.3, // estimated if unavailable
     );
     const maxWave = Math.max(
       depMetrics.maxWaveM * M_TO_FT,
       arrMetrics.maxWaveM * M_TO_FT,
+      numOr(routeWeatherFold.maxWaveFt, 0),
     );
     const minVis = Math.min(depMetrics.minVisNm, arrMetrics.minVisNm);
 
@@ -2965,6 +3070,12 @@ export class SimpleOrchestrator {
         // provenance), else model-issuance time (fail-safe: older clock).
         issuedAt: weatherAgeTimestamp,
         available: weatherAvailable,
+        // Stint 6 (SHARED CONTRACT with risk-score.ts): coverage < 0.8 caps
+        // the weather category at 'marginal' — hours beyond the forecast
+        // horizon are UNKNOWN, not calm. Absent when routeWeather absent
+        // (legacy endpoint-only behavior, no cap).
+        forecastCoverage: routeWeatherFold.forecastCoverage,
+        firstBeyondIso: routeWeatherFold.firstBeyondIso,
       },
       depth: {
         minClearanceFt,
@@ -3873,6 +3984,13 @@ export class SimpleOrchestrator {
       // request carried no tankage fields. Previously stripped by this
       // mapper although the risk score consumed it internally.
       fuelWater: plan.fuelWater ?? null,
+      // Stint 6 wire contract — time-aligned along-route weather (frontend
+      // RouteWeather type: samples[{lat,lon,etaIso,legIndex,status,windKt?,
+      // gustKt?,waveM(number|null),waveStatus?,source?,fetchedAt?,
+      // horizonEndIso?}], coverage{fraction,firstBeyondIso?}, worstCase
+      // {maxWindKt?,maxGustKt?,maxWaveM?,basis:'covered-samples-only'}).
+      // null when sampling was unavailable — the frontend gates on presence.
+      routeWeather: plan.routeWeather ?? null,
       weather: {
         departure: depWeather,
         destination: destWeather,

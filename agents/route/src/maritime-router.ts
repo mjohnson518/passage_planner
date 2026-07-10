@@ -56,6 +56,13 @@ export interface WaterRouteOptions {
    * >7000 nm coastal-heavy leg gets the turn points it needs instead of a
    * corner-cut 60-point degradation. Logged when hit. */
   maxWaypoints?: number;
+  /** RETRY LADDER (findWaterRouteResilient) — mask cells whose center lat is
+   * above this many degrees NORTH. Clamped to the 80 deg polar mask, so it
+   * can only TIGHTEN the search domain, never widen it. */
+  maxNorthLatDeg?: number;
+  /** As maxNorthLatDeg for the SOUTHERN hemisphere: positive degrees south
+   * (e.g. 55 masks cells below 55 S). Clamped to the 80 deg polar mask. */
+  maxSouthLatDeg?: number;
   logger?: Logger;
 }
 
@@ -74,6 +81,19 @@ export interface WaterRouteResult {
    * so no interpolated waypoints are placed mid-isthmus.
    */
   gatewayLegs?: Array<{ fromIdx: number; key: string }>;
+  /**
+   * Maximum |latitude| in degrees over the returned waypoints (set on every
+   * successful result). The SafetyAgent keys its high-latitude / seasonal-ice
+   * advisory on this — routes above ~60N / below ~55S carry ice risk the
+   * land-fraction grid cannot see.
+   */
+  maxAbsLatDeg?: number;
+  /**
+   * Structured worst crossing when `failed` is blocked-crossing — the retry
+   * ladder (findWaterRouteResilient) uses its latitude to decide which
+   * hemisphere to cap on the next attempt.
+   */
+  blockedCrossing?: BlockedCrossing;
   failed?: string;
 }
 
@@ -443,7 +463,11 @@ interface GatewayEdge {
   key: string;
 }
 
-function buildRowTables(grid: NavGridData): {
+function buildRowTables(
+  grid: NavGridData,
+  northLimitDeg: number,
+  southLimitDeg: number,
+): {
   cosLat: Float64Array;
   polar: Uint8Array;
 } {
@@ -452,9 +476,25 @@ function buildRowTables(grid: NavGridData): {
   for (let j = 0; j < grid.height; j++) {
     const lat = -90 + (j + 0.5) * grid.resolutionDeg;
     cosLat[j] = Math.cos(toRad(lat));
-    polar[j] = Math.abs(lat) > POLAR_LAT_LIMIT_DEG ? 1 : 0;
+    polar[j] = lat > northLimitDeg || lat < -southLimitDeg ? 1 : 0;
   }
   return { cosLat, polar };
+}
+
+/** Per-hemisphere latitude limit: the caller's retry-ladder cap clamped to
+ * the 80 deg hard polar mask (caps can only tighten, never widen). */
+function latLimitDeg(cap: number | undefined): number {
+  return typeof cap === "number" && Number.isFinite(cap) && cap > 0
+    ? Math.min(POLAR_LAT_LIMIT_DEG, cap)
+    : POLAR_LAT_LIMIT_DEG;
+}
+
+/** Max |lat| in degrees over a waypoint list (undefined when empty). */
+function maxAbsLatOf(waypoints: WaterRoutePoint[]): number | undefined {
+  if (waypoints.length === 0) return undefined;
+  let max = 0;
+  for (const p of waypoints) max = Math.max(max, Math.abs(p.lat));
+  return max;
 }
 
 /**
@@ -486,7 +526,11 @@ export function findWaterRoute(
   const W = grid.width;
   const H = grid.height;
   const cells = grid.cells;
-  const { cosLat, polar } = buildRowTables(grid);
+  const { cosLat, polar } = buildRowTables(
+    grid,
+    latLimitDeg(opts.maxNorthLatDeg),
+    latLimitDeg(opts.maxSouthLatDeg),
+  );
 
   const navigable = (j: number, i: number): boolean =>
     j >= 0 && j < H && polar[j] === 0 && cells[j * W + i] < BLOCKED_THRESHOLD;
@@ -534,12 +578,14 @@ export function findWaterRoute(
   const goalNode = endCell.j * W + endCell.i;
 
   if (startNode === goalNode) {
+    const waypoints = [{ ...effStart }, { ...effEnd }];
     return {
-      waypoints: [{ ...effStart }, { ...effEnd }],
+      waypoints,
       distanceNm: greatCircleNm(effStart, effEnd),
       snappedStart,
       snappedEnd,
       usedGateways: [],
+      maxAbsLatDeg: maxAbsLatOf(waypoints),
     };
   }
 
@@ -874,6 +920,7 @@ export function findWaterRoute(
         ...empty,
         snappedStart,
         snappedEnd,
+        blockedCrossing: crossing,
         failed: `${ROUTER_FAILURES.blockedCrossing}: ~${crossing.runNm.toFixed(1)} nm land crossing near ${crossing.at.lat.toFixed(2)}, ${crossing.at.lon.toFixed(2)}`,
       };
     }
@@ -910,12 +957,248 @@ export function findWaterRoute(
     "Maritime A* route found",
   );
 
+  const keptWaypoints = kept.map((idx) => pts[idx]);
   return {
-    waypoints: kept.map((idx) => pts[idx]),
+    waypoints: keptWaypoints,
     distanceNm,
     snappedStart,
     snappedEnd,
     usedGateways,
+    maxAbsLatDeg: maxAbsLatOf(keptWaypoints),
     ...(gatewayLegs.length > 0 ? { gatewayLegs } : {}),
   };
+}
+
+/* ------------------------ retry ladder (resilient) ------------------------ */
+
+/**
+ * SAFETY — southern-routing retry ladder for long, constrained routes.
+ *
+ * Verified live failure mode (G9, Lisbon → Los Angeles at 16.8 m draft):
+ * Panama's gateway edge is draft-filtered away, so A* takes the
+ * geodesic-shorter NORTHERN corridor. Depending on simplification that
+ * either (a) fails verify-and-repair on Aleutian/Bering-area crossings, or
+ * (b) "succeeds" through the Northwest Passage at ~74.6 N — water on the
+ * 0.25 deg land-fraction grid, but seasonal pack ice and uncharted narrows
+ * in reality, which the orchestrator's precise NE-10m land check then
+ * refuses. Either way the mariner gets ROUTE_INFEASIBLE while a legal
+ * ~13,000 nm Cape Horn / Good Hope / Suez route exists: the great-circle
+ * heuristic never pushes the search south on its own.
+ *
+ * The ladder (each attempt's output is still gated by findWaterRoute's
+ * verify-and-repair; the 80 deg hard polar mask remains the outer bound and
+ * gateway draft filtering is untouched):
+ *   attempt 1 — findWaterRoute as-is (fast path; almost every route).
+ *   attempt 2 — on a retryable failure (blocked-crossing / no-path /
+ *     budget-exceeded) or a polar-corridor shortcut (route apex above
+ *     ~66.5 deg between non-polar endpoints) with direct GC > 3000 nm:
+ *     re-run with the FAILING hemisphere's latitude capped at 55, then 45
+ *     (caps below the failing latitude only), with the expansion budget
+ *     scaled to the expected detour length.
+ *   attempt 3 — both-hemisphere squeeze at 45 deg as a last resort.
+ * If every capped attempt fails, the FIRST result is returned unchanged —
+ * an honest failure naming the real blocking area, or (endpoints genuinely
+ * polar / no legal detour) the original route with maxAbsLatDeg set so the
+ * SafetyAgent's high-latitude ice advisory fires.
+ */
+export type WaterRouteStrategy = "direct" | "lat-capped-55" | "lat-capped-45";
+
+export interface ResilientWaterRouteResult extends WaterRouteResult {
+  /** Which ladder rung produced the returned result. */
+  strategy: WaterRouteStrategy;
+  /** Total findWaterRoute invocations (1 = ladder never entered). */
+  attempts: number;
+}
+
+/** Ladder entry gate: below this direct-GC distance a lat-capped detour
+ * (~2x GC) is never the right answer — fail honestly instead. */
+export const LADDER_MIN_GC_NM = 3000;
+
+/**
+ * Polar-corridor threshold (Arctic/Antarctic circles): a route whose apex
+ * exceeds this between non-polar endpoints is a transpolar SHORTCUT through
+ * waters the grid cannot vouch for (seasonal ice is not modelled) — prefer
+ * a verified lower-latitude route when one exists.
+ */
+export const POLAR_CORRIDOR_LAT_DEG = 66.5;
+
+/** Ladder latitude caps, tried tightest-last. 55 keeps Kiel (54.4 N) and
+ * Cape Horn (56 S is on the UNCAPPED side); 45 is the tropic-ward squeeze. */
+const RETRY_LAT_CAPS: ReadonlyArray<55 | 45> = [55, 45];
+
+/** Endpoints (plus snap slack: 6 cells = 1.5 deg) must sit below a cap for
+ * the capped attempt to be runnable at all. */
+const ENDPOINT_CAP_MARGIN_DEG = 2;
+
+/** Detour budget model: a Horn/Good Hope detour is ~2x the direct GC —
+ * budget for 2.5x, at ~150 expansions per estimated nm (0.25 deg cells are
+ * ~15 nm; A* explores well beyond the final path). */
+const RETRY_DETOUR_FACTOR = 2.5;
+const RETRY_EXPANSIONS_PER_NM = 150;
+
+/** Hard ceiling on any retry's expansion budget — bounds worst-case CPU to
+ * a couple of seconds per attempt (the real grid has ~1M cells, so this
+ * ceiling can never be the difference between finding and missing a route
+ * on the production artifact). */
+export const RETRY_EXPANSION_CEILING = 2_500_000;
+
+/**
+ * Expansion budget for a ladder retry: scales with the estimated detour
+ * length, never below the caller's/default budget, hard-capped at
+ * RETRY_EXPANSION_CEILING. Pure — unit-tested directly.
+ */
+export function scaledMaxExpansions(
+  directGcNm: number,
+  base: number = DEFAULT_MAX_EXPANSIONS,
+): number {
+  const gc = Number.isFinite(directGcNm) ? Math.max(0, directGcNm) : 0;
+  const scaled = Math.ceil(gc * RETRY_DETOUR_FACTOR * RETRY_EXPANSIONS_PER_NM);
+  return Math.min(RETRY_EXPANSION_CEILING, Math.max(base, scaled));
+}
+
+/** Signed latitude of the great-circle arc's extreme-|lat| point (sampled) —
+ * fallback hemisphere hint when a failure carries no crossing location. */
+function gcExtremeLat(a: WaterRoutePoint, b: WaterRoutePoint): number {
+  const SAMPLES = 32;
+  let extreme = a.lat;
+  for (let s = 1; s <= SAMPLES; s++) {
+    const p = greatCirclePointAt(a, b, s / SAMPLES);
+    if (Math.abs(p.lat) > Math.abs(extreme)) extreme = p.lat;
+  }
+  if (Math.abs(b.lat) > Math.abs(extreme)) extreme = b.lat;
+  return extreme;
+}
+
+/** Signed latitude of the waypoint with the greatest |lat| (0 when empty). */
+function apexLat(waypoints: WaterRoutePoint[]): number {
+  let apex = 0;
+  for (const p of waypoints) if (Math.abs(p.lat) > Math.abs(apex)) apex = p.lat;
+  return apex;
+}
+
+/**
+ * findWaterRoute wrapped in the southern-routing retry ladder (see the
+ * section comment above). This is what the RouteAgent calls; findWaterRoute
+ * keeps its exact contract for direct callers and tests.
+ */
+export function findWaterRouteResilient(
+  start: WaterRoutePoint,
+  end: WaterRoutePoint,
+  opts: WaterRouteOptions = {},
+): ResilientWaterRouteResult {
+  const log = opts.logger ?? defaultLogger;
+  let attempts = 1;
+  const first = findWaterRoute(start, end, opts);
+
+  // Non-retryable failures: no grid, or an endpoint genuinely far inland —
+  // no latitude cap can change either verdict.
+  const retryableFailure =
+    first.failed !== undefined &&
+    first.failed !== ROUTER_FAILURES.notLoaded &&
+    first.failed !== ROUTER_FAILURES.noWaterNearEndpoint;
+
+  // Polar-corridor shortcut: a "successful" route whose apex is beyond the
+  // polar circles between non-polar endpoints (e.g. the Northwest Passage at
+  // 74.6 N on G9). The grid says water; reality says seasonal pack ice.
+  const firstApex = apexLat(first.waypoints);
+  const endpointMaxAbsLat = Math.max(Math.abs(start.lat), Math.abs(end.lat));
+  const polarShortcut =
+    first.failed === undefined &&
+    Math.abs(firstApex) > POLAR_CORRIDOR_LAT_DEG &&
+    endpointMaxAbsLat <= POLAR_CORRIDOR_LAT_DEG;
+
+  const gcNm = greatCircleNm(start, end);
+  if ((!retryableFailure && !polarShortcut) || gcNm <= LADDER_MIN_GC_NM) {
+    return { ...first, strategy: "direct", attempts };
+  }
+
+  // Failing latitude (signed): the worst blocked crossing when we have one,
+  // else the polar apex, else the GC arc's extreme latitude (budget/no-path
+  // failures carry no location).
+  const failLat =
+    first.blockedCrossing?.at.lat ??
+    (polarShortcut ? firstApex : gcExtremeLat(start, end));
+  const north = failLat >= 0;
+
+  // Attempt 2: failing-side caps strictly below the failing latitude.
+  // Attempt 3: both-hemisphere squeeze at 45 as the last resort.
+  const ladder: Array<{ cap: 55 | 45; both: boolean }> = RETRY_LAT_CAPS.filter(
+    (cap) => cap < Math.abs(failLat),
+  ).map((cap) => ({ cap, both: false }));
+  ladder.push({ cap: 45, both: true });
+
+  const budget = scaledMaxExpansions(
+    gcNm,
+    opts.maxExpansions ?? DEFAULT_MAX_EXPANSIONS,
+  );
+  const tried = new Set<string>();
+  for (const rung of ladder) {
+    const capNorth = north || rung.both;
+    const capSouth = !north || rung.both;
+    // The capped hemisphere must still contain the endpoints (with snap
+    // slack) — otherwise the attempt cannot even snap to water.
+    const sideEndpointMax = Math.max(
+      capNorth ? Math.max(start.lat, end.lat) : 0,
+      capSouth ? Math.max(-start.lat, -end.lat) : 0,
+    );
+    if (sideEndpointMax > rung.cap - ENDPOINT_CAP_MARGIN_DEG) continue;
+
+    const capOpts: WaterRouteOptions = {
+      ...opts,
+      maxExpansions: budget,
+      ...(capNorth ? { maxNorthLatDeg: rung.cap } : {}),
+      ...(capSouth ? { maxSouthLatDeg: rung.cap } : {}),
+    };
+    const signature = `${capOpts.maxNorthLatDeg ?? ""}:${capOpts.maxSouthLatDeg ?? ""}`;
+    if (tried.has(signature)) continue;
+    tried.add(signature);
+
+    attempts++;
+    const strategy: WaterRouteStrategy = `lat-capped-${rung.cap}`;
+    log.warn(
+      {
+        start,
+        end,
+        strategy,
+        capNorth: capNorth ? rung.cap : undefined,
+        capSouth: capSouth ? rung.cap : undefined,
+        failLat: Math.round(failLat * 100) / 100,
+        reason: first.failed ?? "polar-corridor-shortcut",
+        maxExpansions: budget,
+        attempt: attempts,
+      },
+      "Routing retry ladder: re-running A* with latitude cap",
+    );
+    const retry = findWaterRoute(start, end, capOpts);
+    if (retry.failed === undefined) {
+      log.info(
+        {
+          start,
+          end,
+          strategy,
+          attempts,
+          distanceNm: Math.round(retry.distanceNm),
+          maxAbsLatDeg: retry.maxAbsLatDeg,
+          usedGateways: retry.usedGateways,
+        },
+        "Routing retry ladder produced a legal lower-latitude route",
+      );
+      return { ...retry, strategy, attempts };
+    }
+    log.warn(
+      { start, end, strategy, failed: retry.failed },
+      "Routing retry ladder attempt failed",
+    );
+  }
+
+  // Every rung failed: return the FIRST result unchanged — an honest failure
+  // naming the real blocking area, or (no legal detour exists) the original
+  // polar route with maxAbsLatDeg set so the ice advisory fires downstream.
+  if (polarShortcut) {
+    log.warn(
+      { start, end, apexLatDeg: Math.round(firstApex * 10) / 10, attempts },
+      "No lower-latitude alternative found — returning polar-corridor route (high-latitude advisory applies)",
+    );
+  }
+  return { ...first, strategy: "direct", attempts };
 }

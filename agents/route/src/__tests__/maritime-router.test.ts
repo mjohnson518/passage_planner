@@ -17,9 +17,13 @@ import { describe, it, expect } from "@jest/globals";
 
 import {
   MAX_CROSSING_NM,
+  POLAR_CORRIDOR_LAT_DEG,
+  RETRY_EXPANSION_CEILING,
   findWaterRoute,
+  findWaterRouteResilient,
   greatCircleNm,
   ROUTER_FAILURES,
+  scaledMaxExpansions,
   worstBlockedCrossing,
 } from "../maritime-router";
 import {
@@ -393,6 +397,152 @@ describe("findWaterRoute (synthetic grids)", () => {
       3,
     );
   });
+
+  it("honors maxNorthLatDeg: the capped hemisphere is masked out of the search", () => {
+    // Two-cell-thick wall with its ONLY gap in the high Arctic (72.5/77.5 N
+    // rows). Uncapped, the router shortcuts through the gap; capped at 55 N
+    // it must wrap the long way around instead — and never poke above 55 N.
+    const grid = syntheticGrid({
+      cellValue: (j, i) =>
+        (i === 35 || i === 36) && j !== 32 && j !== 33 ? 255 : 0,
+    });
+    const start = { lat: 30, lon: -60 };
+    const end = { lat: 30, lon: 60 };
+
+    const uncapped = findWaterRoute(start, end, { grid });
+    expect(uncapped.failed).toBeUndefined();
+    expect(Math.max(...uncapped.waypoints.map((p) => p.lat))).toBeGreaterThan(
+      66.5,
+    );
+
+    const capped = findWaterRoute(start, end, { grid, maxNorthLatDeg: 55 });
+    expect(capped.failed).toBeUndefined();
+    for (const wp of capped.waypoints) {
+      expect(wp.lat).toBeLessThanOrEqual(55);
+    }
+    expect(capped.distanceNm).toBeGreaterThan(uncapped.distanceNm);
+    expectAllWaypointsNavigable(capped.waypoints, grid);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Retry ladder (findWaterRouteResilient)                              */
+/* ------------------------------------------------------------------ */
+
+describe("scaledMaxExpansions (retry expansion budget)", () => {
+  it("never shrinks below the caller's base budget", () => {
+    expect(scaledMaxExpansions(0, 500)).toBe(500);
+    expect(scaledMaxExpansions(1, 1_000_000)).toBe(1_000_000);
+  });
+
+  it("scales proportionally with the estimated detour (2.5x GC, 150/nm)", () => {
+    expect(scaledMaxExpansions(4000, 1000)).toBe(Math.ceil(4000 * 2.5 * 150));
+    expect(scaledMaxExpansions(5000, 1000)).toBeGreaterThan(
+      scaledMaxExpansions(4000, 1000),
+    );
+  });
+
+  it("is hard-capped at the CPU ceiling regardless of distance", () => {
+    expect(scaledMaxExpansions(20_000, 1000)).toBe(RETRY_EXPANSION_CEILING);
+    expect(scaledMaxExpansions(Number.MAX_SAFE_INTEGER, 1000)).toBe(
+      RETRY_EXPANSION_CEILING,
+    );
+  });
+
+  it("tolerates garbage distances (never NaN, never below base)", () => {
+    expect(scaledMaxExpansions(NaN, 700)).toBe(700);
+    expect(scaledMaxExpansions(-50, 700)).toBe(700);
+  });
+});
+
+describe("findWaterRouteResilient (retry ladder, synthetic grids)", () => {
+  it("open-water routes take the fast path: strategy 'direct', ONE attempt", () => {
+    const grid = syntheticGrid();
+    const result = findWaterRouteResilient(
+      { lat: 0, lon: -30 },
+      { lat: 0, lon: 30 },
+      { grid },
+    );
+    expect(result.failed).toBeUndefined();
+    expect(result.strategy).toBe("direct");
+    expect(result.attempts).toBe(1);
+    expect(result.maxAbsLatDeg).toBeDefined();
+    expect(result.maxAbsLatDeg!).toBeLessThan(10);
+  });
+
+  it("re-routes a polar-corridor shortcut through the capped ladder (lat-capped-55)", () => {
+    // The only break in the wall is in the high Arctic: the fast path
+    // shortcuts through it (grid says water; reality says seasonal pack
+    // ice). The ladder must produce the legal lower-latitude route instead.
+    const grid = syntheticGrid({
+      cellValue: (j, i) =>
+        (i === 35 || i === 36) && j !== 32 && j !== 33 ? 255 : 0,
+    });
+    const start = { lat: 30, lon: -60 };
+    const end = { lat: 30, lon: 60 }; // direct GC ~5,800 nm (> 3,000 nm gate)
+
+    const result = findWaterRouteResilient(start, end, { grid });
+
+    expect(result.failed).toBeUndefined();
+    expect(result.strategy).toBe("lat-capped-55");
+    expect(result.attempts).toBe(2);
+    for (const wp of result.waypoints) {
+      expect(Math.abs(wp.lat)).toBeLessThanOrEqual(55);
+    }
+    expect(result.maxAbsLatDeg!).toBeLessThanOrEqual(55);
+    // The legal route is the long way around — far beyond the direct GC.
+    expect(result.distanceNm).toBeGreaterThan(greatCircleNm(start, end) * 1.5);
+    expectAllWaypointsNavigable(result.waypoints, grid);
+  });
+
+  it("returns the ORIGINAL polar route when no lower-latitude alternative exists (advisory, not infeasible)", () => {
+    // TWO Arctic-gapped walls (one at lon ~0, one at the antimeridian): the
+    // only water connection between the hemispheres is polar, in BOTH
+    // directions. Every capped rung must fail, and the ladder must fall back
+    // to the fast-path polar route — honest maxAbsLatDeg lets the
+    // SafetyAgent's high-latitude ice advisory fire instead of refusing a
+    // route that is genuinely the only one.
+    const grid = syntheticGrid({
+      cellValue: (j, i) =>
+        (i === 35 || i === 36 || i === 0 || i === 71) && j !== 32 && j !== 33
+          ? 255
+          : 0,
+    });
+    const start = { lat: 30, lon: -60 };
+    const end = { lat: 30, lon: 60 };
+
+    const result = findWaterRouteResilient(start, end, { grid });
+
+    expect(result.failed).toBeUndefined();
+    expect(result.strategy).toBe("direct"); // returned route IS the fast-path one
+    expect(result.attempts).toBeGreaterThan(1); // …but the ladder was tried
+    expect(result.maxAbsLatDeg!).toBeGreaterThan(POLAR_CORRIDOR_LAT_DEG);
+    expectAllWaypointsNavigable(result.waypoints, grid);
+  });
+
+  it("does NOT ladder a route whose ENDPOINT is genuinely polar (high-latitude port)", () => {
+    const grid = syntheticGrid();
+    const result = findWaterRouteResilient(
+      { lat: 70, lon: 0 }, // the port itself is above the polar circle
+      { lat: 0, lon: 0 },
+      { grid },
+    );
+    expect(result.failed).toBeUndefined();
+    expect(result.strategy).toBe("direct");
+    expect(result.attempts).toBe(1);
+    expect(result.maxAbsLatDeg!).toBeGreaterThan(POLAR_CORRIDOR_LAT_DEG);
+  });
+
+  it("returns non-retryable failures immediately (unloaded grid; far-inland endpoint)", () => {
+    const unloaded = findWaterRouteResilient(
+      { lat: 0, lon: 0 },
+      { lat: 10, lon: 10 },
+      { grid: emptyNavGrid() },
+    );
+    expect(unloaded.failed).toBe(ROUTER_FAILURES.notLoaded);
+    expect(unloaded.strategy).toBe("direct");
+    expect(unloaded.attempts).toBe(1);
+  });
 });
 
 /* ------------------------------------------------------------------ */
@@ -584,5 +734,42 @@ describe("findWaterRoute (real artifact)", () => {
     expect(result.failed).toBeUndefined();
     expect(result.waypoints.length).toBeLessThanOrEqual(60);
     expectAllWaypointsNavigable(result.waypoints, navGrid);
+  });
+
+  it("G9 resilient: deep-draft Lisbon → LA retries SOUTH — a legal Cape Horn/Good Hope-class route materializes", () => {
+    const lisbon = { lat: 38.69, lon: -9.42 };
+    const la = { lat: 33.71, lon: -118.27 };
+    // draft 16.8 m > Panama's 15.2 m: the fast path shortcuts through the
+    // Northwest Passage (~74.6 N — pack ice the grid cannot see, refused by
+    // the orchestrator's precise land check). The ladder must materialize
+    // the legal ~12,500 nm southern route instead.
+    const result = findWaterRouteResilient(lisbon, la, { draftM: 16.8 });
+
+    expect(result.failed).toBeUndefined();
+    expect(result.strategy).toMatch(/^lat-capped-(55|45)$/);
+    expect(result.attempts).toBeGreaterThan(1);
+    expect(result.usedGateways).not.toContain("panama");
+    expect(result.distanceNm).toBeGreaterThan(11_000);
+    expect(result.distanceNm).toBeLessThan(17_000);
+    // Apex plausible for Cape Horn (~56 S) or Good Hope (~35 S) — never a
+    // polar corridor.
+    expect(result.maxAbsLatDeg!).toBeGreaterThan(30);
+    expect(result.maxAbsLatDeg!).toBeLessThan(60);
+    expectAllWaypointsNavigable(result.waypoints, navGrid);
+    // Verify-and-repair gated the capped attempt too: every crossing < 5 nm.
+    const gwIdx = new Set((result.gatewayLegs ?? []).map((l) => l.fromIdx));
+    const worst = worstBlockedCrossing(result.waypoints, navGrid, gwIdx);
+    expect(worst?.runNm ?? 0).toBeLessThan(MAX_CROSSING_NM);
+  }, 60_000);
+
+  it("resilient: a normal coastal route (Boston → Portland) NEVER enters the ladder", () => {
+    const result = findWaterRouteResilient(
+      { lat: 42.3601, lon: -71.0589 },
+      { lat: 43.6591, lon: -70.2568 },
+    );
+    expect(result.failed).toBeUndefined();
+    expect(result.strategy).toBe("direct");
+    expect(result.attempts).toBe(1); // ladder-entry counter: fast path only
+    expect(result.maxAbsLatDeg!).toBeLessThan(45);
   });
 });

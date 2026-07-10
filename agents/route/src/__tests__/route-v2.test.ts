@@ -195,11 +195,13 @@ describe("calculate_route v2 (auto-avoid default)", () => {
   });
 
   it("falls back to a direct route with routeAdjustmentFailed when the router fails internally", async () => {
-    jest.spyOn(maritimeRouter, "findWaterRoute").mockReturnValue({
+    jest.spyOn(maritimeRouter, "findWaterRouteResilient").mockReturnValue({
       waypoints: [],
       distanceNm: 0,
       usedGateways: [],
       failed: "no-water-path-found",
+      strategy: "direct",
+      attempts: 1,
     });
 
     const result = (await agent.callTool("calculate_route", {
@@ -302,7 +304,7 @@ describe("calculate_route v2 (auto-avoid default)", () => {
   it("flags a negligible auto-adjustment as cosmetic (suppression signal for the orchestrator)", async () => {
     // Router returns one extra turn point almost on the direct track:
     // addedNm < 5, no gateway, no snap → cosmetic=true, data kept on wire.
-    jest.spyOn(maritimeRouter, "findWaterRoute").mockReturnValue({
+    jest.spyOn(maritimeRouter, "findWaterRouteResilient").mockReturnValue({
       waypoints: [
         { lat: boston.startLat, lon: boston.startLon },
         { lat: 43.01, lon: -70.66 }, // ~on the Boston→Portland great circle
@@ -310,6 +312,8 @@ describe("calculate_route v2 (auto-avoid default)", () => {
       ],
       distanceNm: 86,
       usedGateways: [],
+      strategy: "direct",
+      attempts: 1,
     });
 
     const result = (await agent.callTool("calculate_route", {
@@ -328,7 +332,7 @@ describe("calculate_route v2 (auto-avoid default)", () => {
   });
 
   it("does NOT flag cosmetic when the endpoint was snapped, even for a tiny detour", async () => {
-    jest.spyOn(maritimeRouter, "findWaterRoute").mockReturnValue({
+    jest.spyOn(maritimeRouter, "findWaterRouteResilient").mockReturnValue({
       waypoints: [
         { lat: 42.37, lon: -71.05 },
         { lat: portland.endLat, lon: portland.endLon },
@@ -336,6 +340,8 @@ describe("calculate_route v2 (auto-avoid default)", () => {
       distanceNm: 86,
       usedGateways: [],
       snappedStart: { lat: 42.37, lon: -71.05 },
+      strategy: "direct",
+      attempts: 1,
     });
 
     const result = (await agent.callTool("calculate_route", {
@@ -366,19 +372,20 @@ describe("calculate_route v2 (auto-avoid default)", () => {
     expect(result.isError).not.toBe(true);
     const data = findData(result);
 
-    if (data.routeAdjustmentFailed) {
-      // Only acceptable as an honest failure naming the blocking area.
-      expect(data.routeAdjustmentFailed).toMatch(
-        /blocked-crossing: ~[\d.]+ nm land crossing near -?[\d.]+, -?[\d.]+/,
-      );
-      return;
-    }
-
+    // Retry ladder (findWaterRouteResilient): the polar-corridor shortcut
+    // (NW Passage at ~74.6 N) is refused and the legal southern route
+    // (Cape Horn / Good Hope class, ~2.5x the 4930 nm GC) materializes.
+    expect(data.routeAdjustmentFailed).toBeUndefined();
+    expect(data.routingStrategy).toMatch(/^lat-capped-(55|45)$/);
     expect(data.autoAdjusted).toBeDefined();
     expect(data.autoAdjusted.usedGateways).not.toContain("panama");
     expect(data.autoAdjusted.cosmetic).toBeUndefined(); // thousands of nm added
-    expect(data.totalDistance).toBeGreaterThan(5500); // far beyond the 4930 nm GC
-    expect(data.totalDistance).toBeLessThan(20_000);
+    expect(data.totalDistance).toBeGreaterThan(11_000);
+    expect(data.totalDistance).toBeLessThan(17_000);
+    // High-latitude advisory input for the SafetyAgent: apex plausible for
+    // Cape Horn (~56 S) / Good Hope (~35 S) — never a polar corridor.
+    expect(data.maxAbsLatDeg).toBeGreaterThan(30);
+    expect(data.maxAbsLatDeg).toBeLessThan(60);
 
     // No corner-cut land crossings ≥ 5 nm anywhere on the full returned
     // polyline (turn points AND engine-interpolated waypoints), and never

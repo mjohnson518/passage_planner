@@ -32,6 +32,11 @@ import {
   USER_WAYPOINT_MATCH_TOLERANCE_DEG,
   matchesRequestWaypoint,
   mapRouteWaypointsForWire,
+  buildRouteWeatherSamples,
+  assembleRouteWeatherBlock,
+  buildForecastHorizonWarning,
+  foldRouteWeatherForRisk,
+  ROUTE_WEATHER_SAMPLING_UNAVAILABLE_WARNING,
   type WireRouteWaypoint,
 } from "../../services/planning-helpers";
 
@@ -1091,5 +1096,442 @@ describe("extractSamplingWaypoints", () => {
         fallback,
       ),
     ).toBe(fallback);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Stint 6 — time-aligned along-route weather (plan §2.4 / Phase 4)
+// ---------------------------------------------------------------------------
+
+describe("buildRouteWeatherSamples", () => {
+  const T0 = Date.UTC(2026, 6, 15, 12, 0, 0);
+  const hrs = (h: number) => new Date(T0 + h * MS_PER_HOUR).toISOString();
+
+  it("returns [] for fewer than 2 usable waypoints", () => {
+    expect(buildRouteWeatherSamples(undefined)).toEqual([]);
+    expect(buildRouteWeatherSamples([])).toEqual([]);
+    expect(
+      buildRouteWeatherSamples([{ lat: 42, lon: -70, eta: hrs(0) }]),
+    ).toEqual([]);
+  });
+
+  it("returns [] when the first or last waypoint has no parseable ETA (cannot time-align)", () => {
+    expect(
+      buildRouteWeatherSamples([
+        { lat: 0, lon: 0 },
+        { lat: 1, lon: 0, eta: hrs(10) },
+      ]),
+    ).toEqual([]);
+    expect(
+      buildRouteWeatherSamples([
+        { lat: 0, lon: 0, eta: hrs(0) },
+        { lat: 1, lon: 0, eta: "not-a-date" },
+      ]),
+    ).toEqual([]);
+  });
+
+  it("keeps the exact first and last waypoints on a short route (2 samples)", () => {
+    const samples = buildRouteWeatherSamples([
+      { lat: 42.36, lon: -71.06, eta: hrs(0) },
+      { lat: 43.66, lon: -70.26, eta: hrs(18) },
+    ]);
+    expect(samples).toHaveLength(2);
+    expect(samples[0]).toEqual({
+      lat: 42.36,
+      lon: -71.06,
+      etaIso: hrs(0),
+      legIndex: 0,
+    });
+    expect(samples[samples.length - 1]).toMatchObject({
+      lat: 43.66,
+      lon: -70.26,
+      etaIso: hrs(18),
+    });
+  });
+
+  it("spaces samples ~every 200 nm when distance yields more samples than time", () => {
+    // Meridian run: 30° of latitude ≈ 1801 nm (haversine, R=3440.065) in
+    // 100 h. ceil(1801/200)=10 distance intervals > ceil(100/24)=5 time
+    // intervals ⇒ distance governs ⇒ 11 samples.
+    const wps = [0, 5, 10, 15, 20, 25, 30].map((lat, i) => ({
+      lat,
+      lon: 0,
+      eta: hrs((100 * i) / 6),
+    }));
+    const samples = buildRouteWeatherSamples(wps);
+    expect(samples).toHaveLength(11); // 10 intervals + 1
+    expect(samples[0].lat).toBe(0);
+    expect(samples[10].lat).toBe(30);
+    for (let i = 1; i < samples.length; i++) {
+      const dNm = Math.abs(samples[i].lat - samples[i - 1].lat) * 60;
+      expect(dNm).toBeLessThanOrEqual(200 + 1e-6);
+    }
+    // legIndex carried and non-decreasing
+    for (let i = 1; i < samples.length; i++) {
+      expect(samples[i].legIndex).toBeGreaterThanOrEqual(
+        samples[i - 1].legIndex,
+      );
+    }
+  });
+
+  it("spaces samples ~every 24 h when time yields more samples than distance", () => {
+    // Slow drift: 120 nm over 240 h → time governs (10 intervals vs 1).
+    const samples = buildRouteWeatherSamples([
+      { lat: 0, lon: 0, eta: hrs(0) },
+      { lat: 2, lon: 0, eta: hrs(240) },
+    ]);
+    expect(samples).toHaveLength(11);
+    for (let i = 1; i < samples.length; i++) {
+      const dtHr =
+        (new Date(samples[i].etaIso).getTime() -
+          new Date(samples[i - 1].etaIso).getTime()) /
+        MS_PER_HOUR;
+      expect(dtHr).toBeCloseTo(24, 5);
+    }
+    expect(samples[10]).toMatchObject({ lat: 2, lon: 0, etaIso: hrs(240) });
+  });
+
+  it("thins evenly to the 60-sample cap, always keeping first and last", () => {
+    // 100° of latitude worth of legs = 12000 nm → 60 raw intervals; ETA span
+    // 100 days → 100 time intervals. Both exceed the cap of 59 intervals.
+    const wps = Array.from({ length: 101 }, (_, i) => ({
+      lat: i - 50,
+      lon: 10,
+      eta: hrs(i * 24),
+    }));
+    const samples = buildRouteWeatherSamples(wps);
+    expect(samples.length).toBeLessThanOrEqual(60);
+    expect(samples[0]).toMatchObject({ lat: -50, lon: 10, etaIso: hrs(0) });
+    expect(samples[samples.length - 1]).toMatchObject({
+      lat: 50,
+      lon: 10,
+      etaIso: hrs(2400),
+    });
+  });
+
+  it("never places a sample strictly inside a gateway-transit leg (snaps to the exit)", () => {
+    // Leg 0 is a marked canal transit 300 nm long; a 180 nm target falls
+    // inside it and must snap to the exit waypoint instead of mid-canal.
+    const samples = buildRouteWeatherSamples([
+      { lat: 0, lon: 0, eta: hrs(0), gatewayTransit: "kiel" },
+      { lat: 0, lon: 5, eta: hrs(30) },
+      { lat: 0, lon: 6, eta: hrs(36) },
+    ]);
+    for (const s of samples) {
+      const strictlyInsideCanal = s.lon > 0 && s.lon < 5;
+      expect(strictlyInsideCanal).toBe(false);
+    }
+    expect(samples.some((s) => s.lon === 5)).toBe(true);
+    expect(samples[0]).toMatchObject({ lat: 0, lon: 0 });
+    expect(samples[samples.length - 1]).toMatchObject({ lat: 0, lon: 6 });
+  });
+
+  it("interpolates missing INTERIOR ETAs by distance and keeps ETAs monotonic", () => {
+    const samples = buildRouteWeatherSamples([
+      { lat: 0, lon: 0, eta: hrs(0) },
+      { lat: 2, lon: 0 }, // no ETA — halfway by distance ⇒ hour 20
+      { lat: 4, lon: 0, eta: hrs(40) },
+    ]);
+    expect(samples.length).toBeGreaterThanOrEqual(2);
+    let prevMs = -Infinity;
+    for (const s of samples) {
+      const ms = new Date(s.etaIso).getTime();
+      expect(ms).toBeGreaterThanOrEqual(prevMs);
+      prevMs = ms;
+    }
+    const mid = samples.find((s) => s.lat === 2);
+    expect(mid).toBeDefined();
+    expect(mid!.etaIso).toBe(hrs(20));
+  });
+
+  it("interpolates longitude across the antimeridian without spanning the globe", () => {
+    const samples = buildRouteWeatherSamples([
+      { lat: 0, lon: 178, eta: hrs(0) },
+      { lat: 0, lon: -178, eta: hrs(48) },
+    ]);
+    for (const s of samples) {
+      expect(Math.abs(s.lon)).toBeGreaterThanOrEqual(178 - 1e-9);
+      expect(Math.abs(s.lon)).toBeLessThanOrEqual(180);
+    }
+  });
+});
+
+describe("assembleRouteWeatherBlock", () => {
+  const requested = [
+    { lat: 40, lon: -70, etaIso: "2026-07-15T12:00:00.000Z", legIndex: 0 },
+    { lat: 41, lon: -68, etaIso: "2026-07-16T12:00:00.000Z", legIndex: 2 },
+    { lat: 42, lon: -66, etaIso: "2026-07-17T12:00:00.000Z", legIndex: 4 },
+  ];
+  const envelope = (data: any) => ({
+    content: [
+      { type: "text", text: "Route weather" },
+      { type: "data", data },
+    ],
+  });
+
+  it("returns null on tool failure, isError, missing payload, or bad coverage", () => {
+    expect(assembleRouteWeatherBlock(requested, null)).toBeNull();
+    expect(
+      assembleRouteWeatherBlock(requested, { isError: true, content: [] }),
+    ).toBeNull();
+    expect(
+      assembleRouteWeatherBlock(requested, { content: [{ type: "text" }] }),
+    ).toBeNull();
+    expect(
+      assembleRouteWeatherBlock(
+        requested,
+        envelope({ samples: [], coverage: { fraction: 1 } }),
+      ),
+    ).toBeNull();
+    expect(
+      assembleRouteWeatherBlock(
+        requested,
+        envelope({
+          samples: [{ lat: 40, lon: -70, etaIso: "x", status: "forecast" }],
+          coverage: { fraction: "not-a-number" },
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("zips legIndex back onto the wire samples and computes covered-only worstCase", () => {
+    const block = assembleRouteWeatherBlock(
+      requested,
+      envelope({
+        samples: [
+          {
+            lat: 40,
+            lon: -70,
+            etaIso: requested[0].etaIso,
+            status: "forecast",
+            windKt: 12,
+            gustKt: 18,
+            waveM: 1.2,
+            waveStatus: "forecast",
+            source: "noaa",
+            fetchedAt: "2026-07-15T11:00:00.000Z",
+            horizonEndIso: "2026-07-22T12:00:00.000Z",
+          },
+          {
+            lat: 41,
+            lon: -68,
+            etaIso: requested[1].etaIso,
+            status: "forecast",
+            windKt: 25,
+            gustKt: 34,
+            waveM: null,
+            waveStatus: "beyond-wave-horizon",
+            source: "openmeteo",
+            horizonEndIso: "2026-07-24T12:00:00.000Z",
+          },
+          {
+            lat: 42,
+            lon: -66,
+            etaIso: requested[2].etaIso,
+            status: "beyond-horizon",
+            horizonEndIso: "2026-07-24T12:00:00.000Z",
+          },
+        ],
+        coverage: { fraction: 0.5, firstBeyondIso: requested[2].etaIso },
+      }),
+    );
+    expect(block).not.toBeNull();
+    expect(block!.samples.map((s) => s.legIndex)).toEqual([0, 2, 4]);
+    expect(block!.samples[0]).toMatchObject({
+      status: "forecast",
+      windKt: 12,
+      waveM: 1.2,
+      waveStatus: "forecast",
+      source: "noaa",
+    });
+    // Wave-blind wind-covered sample keeps waveM null — NEVER 0.
+    expect(block!.samples[1].waveM).toBeNull();
+    expect(block!.samples[1].waveStatus).toBe("beyond-wave-horizon");
+    // Beyond-horizon sample carries no fabricated numbers.
+    expect(block!.samples[2].windKt).toBeUndefined();
+    expect(block!.samples[2].waveM).toBeUndefined();
+    // worstCase over covered samples only, basis marked.
+    expect(block!.worstCase).toEqual({
+      basis: "covered-samples-only",
+      maxWindKt: 25,
+      maxGustKt: 34,
+      maxWaveM: 1.2,
+    });
+    expect(block!.coverage).toEqual({
+      fraction: 0.5,
+      firstBeyondIso: requested[2].etaIso,
+    });
+  });
+
+  it("degrades unknown statuses to 'unavailable' and clamps coverage into 0..1", () => {
+    const block = assembleRouteWeatherBlock(
+      requested,
+      envelope({
+        samples: [
+          {
+            lat: 40,
+            lon: -70,
+            etaIso: requested[0].etaIso,
+            status: "totally-novel-status",
+            windKt: 99,
+          },
+        ],
+        coverage: { fraction: 1.7 },
+      }),
+    );
+    expect(block!.samples[0].status).toBe("unavailable");
+    expect(block!.samples[0].windKt).toBeUndefined();
+    expect(block!.coverage.fraction).toBe(1);
+    expect(block!.worstCase).toEqual({ basis: "covered-samples-only" });
+  });
+
+  it("nulls contradictory wave data (finite waveM with beyond-wave-horizon status)", () => {
+    const block = assembleRouteWeatherBlock(
+      requested,
+      envelope({
+        samples: [
+          {
+            lat: 40,
+            lon: -70,
+            etaIso: requested[0].etaIso,
+            status: "forecast",
+            windKt: 10,
+            waveM: 2.5,
+            waveStatus: "beyond-wave-horizon",
+          },
+        ],
+        coverage: { fraction: 1 },
+      }),
+    );
+    expect(block!.samples[0].waveM).toBeNull();
+    expect(block!.worstCase.maxWaveM).toBeUndefined();
+  });
+});
+
+describe("buildForecastHorizonWarning", () => {
+  const sample = (
+    status: "forecast" | "beyond-horizon",
+    etaIso: string,
+    horizonEndIso?: string,
+  ) => ({
+    lat: 0,
+    lon: 0,
+    etaIso,
+    legIndex: 0,
+    status,
+    ...(horizonEndIso ? { horizonEndIso } : {}),
+  });
+  const block = (fraction: number, samples: any[], firstBeyondIso?: string) =>
+    ({
+      samples,
+      coverage: { fraction, ...(firstBeyondIso ? { firstBeyondIso } : {}) },
+      worstCase: { basis: "covered-samples-only" as const },
+    }) as any;
+
+  it("returns null for full coverage or absent routeWeather", () => {
+    expect(buildForecastHorizonWarning(null)).toBeNull();
+    expect(buildForecastHorizonWarning(undefined)).toBeNull();
+    expect(
+      buildForecastHorizonWarning(
+        block(1, [sample("forecast", "2026-07-15T12:00:00.000Z")]),
+      ),
+    ).toBeNull();
+  });
+
+  it("emits an INFO-tier line (no ⚠️) at coverage ≥ 0.8", () => {
+    const w = buildForecastHorizonWarning(
+      block(0.85, [
+        sample(
+          "forecast",
+          "2026-07-15T12:00:00.000Z",
+          "2026-07-23T12:00:00.000Z",
+        ),
+        sample("beyond-horizon", "2026-07-25T12:00:00.000Z"),
+      ]),
+    );
+    expect(w).toContain("⏳ Forecast horizon");
+    expect(w).toContain("85%");
+    expect(w).toContain("(through 2026-07-23)");
+    expect(w).toContain("UNKNOWN");
+    expect(w!.startsWith("⚠️")).toBe(false);
+  });
+
+  it("emits a ⚠️-tier line below 0.8 coverage", () => {
+    const w = buildForecastHorizonWarning(
+      block(
+        0.4,
+        [sample("beyond-horizon", "2026-07-25T12:00:00.000Z")],
+        "2026-07-25T12:00:00.000Z",
+      ),
+    );
+    expect(w!.startsWith("⚠️ ")).toBe(true);
+    expect(w).toContain("40%");
+    // No covered horizonEndIso — falls back to firstBeyondIso for the date.
+    expect(w).toContain("(through 2026-07-25)");
+  });
+
+  it("never rounds partial coverage up to 100% (honesty guard)", () => {
+    const w = buildForecastHorizonWarning(
+      block(0.999, [sample("beyond-horizon", "2026-07-25T12:00:00.000Z")]),
+    );
+    expect(w).toContain("99%");
+    expect(w).not.toContain("100%");
+  });
+
+  it("never contains blocking/critical wording (coherence backstop safety)", () => {
+    for (const fraction of [0.05, 0.5, 0.79, 0.8, 0.99]) {
+      const w = buildForecastHorizonWarning(
+        block(fraction, [sample("beyond-horizon", "2026-07-25T12:00:00.000Z")]),
+      );
+      expect(w).not.toBeNull();
+      expect(BLOCKING_WARNING_RE.test(w!)).toBe(false);
+      expect(w).not.toContain("CRITICAL");
+      expect(w).not.toContain("NO-GO");
+    }
+    // The sampling-unavailable warning must be equally non-blocking.
+    expect(
+      BLOCKING_WARNING_RE.test(ROUTE_WEATHER_SAMPLING_UNAVAILABLE_WARNING),
+    ).toBe(false);
+    expect(ROUTE_WEATHER_SAMPLING_UNAVAILABLE_WARNING).not.toContain(
+      "CRITICAL",
+    );
+  });
+});
+
+describe("foldRouteWeatherForRisk", () => {
+  it("returns {} when routeWeather is absent (legacy behavior unchanged)", () => {
+    expect(foldRouteWeatherForRisk(null)).toEqual({});
+    expect(foldRouteWeatherForRisk(undefined)).toEqual({});
+  });
+
+  it("maps covered worst-case wind/gust (kt) and converts waves m → ft", () => {
+    const fold = foldRouteWeatherForRisk({
+      samples: [],
+      coverage: { fraction: 0.6, firstBeyondIso: "2026-07-20T00:00:00.000Z" },
+      worstCase: {
+        basis: "covered-samples-only",
+        maxWindKt: 28,
+        maxGustKt: 41,
+        maxWaveM: 3,
+      },
+    });
+    expect(fold.maxWindKt).toBe(28);
+    expect(fold.maxGustKt).toBe(41);
+    expect(fold.maxWaveFt).toBeCloseTo(9.84252, 4);
+    expect(fold.forecastCoverage).toBe(0.6);
+    expect(fold.firstBeyondIso).toBe("2026-07-20T00:00:00.000Z");
+  });
+
+  it("omits absent worst-case fields and clamps coverage into 0..1", () => {
+    const fold = foldRouteWeatherForRisk({
+      samples: [],
+      coverage: { fraction: 1.4 },
+      worstCase: { basis: "covered-samples-only" },
+    });
+    expect(fold.maxWindKt).toBeUndefined();
+    expect(fold.maxGustKt).toBeUndefined();
+    expect(fold.maxWaveFt).toBeUndefined();
+    expect(fold.forecastCoverage).toBe(1);
+    expect(fold.firstBeyondIso).toBeUndefined();
   });
 });

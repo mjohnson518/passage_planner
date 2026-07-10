@@ -10,7 +10,11 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { RoutingEngine, LatLon, Route, Waypoint } from "./routing-engine";
-import { findWaterRoute, ROUTER_FAILURES } from "./maritime-router";
+import {
+  findWaterRouteResilient,
+  ROUTER_FAILURES,
+  WaterRouteStrategy,
+} from "./maritime-router";
 import { gateways as navGridGateways } from "./nav-grid";
 
 /** One ordered point in a multi-leg route request (single internal shape). */
@@ -35,6 +39,19 @@ interface LegSummary {
 /** calculate_route v2 payload: the legacy Route shape plus additive fields. */
 interface RouteV2Payload extends Route {
   routing?: "auto-avoid" | "direct";
+  /**
+   * Southern-routing retry ladder (maritime-router findWaterRouteResilient):
+   * strongest strategy any leg needed. Anything other than 'direct' means at
+   * least one leg was re-routed with a latitude cap because the fast path
+   * failed or shortcut through a polar corridor.
+   */
+  routingStrategy?: WaterRouteStrategy;
+  /**
+   * Max |lat| in degrees over ALL returned waypoints (set for every route,
+   * including routing='direct'). The SafetyAgent keys its high-latitude /
+   * seasonal-ice advisory on this.
+   */
+  maxAbsLatDeg?: number;
   legs?: LegSummary[];
   autoAdjusted?: {
     addedWaypoints: number;
@@ -382,6 +399,13 @@ export class RouteAgent extends BaseAgent {
     let snappedEnd: { lat: number; lon: number } | undefined;
     let directGcNm = 0;
     let turnCounter = 0;
+    // Strongest retry-ladder strategy any leg needed (45 is tighter than 55).
+    const strategyRank: Record<WaterRouteStrategy, number> = {
+      direct: 0,
+      "lat-capped-55": 1,
+      "lat-capped-45": 2,
+    };
+    let routingStrategy: WaterRouteStrategy = "direct";
 
     // Expand each consecutive pair into water-only turn points (auto-avoid)
     // or keep it direct.
@@ -401,7 +425,11 @@ export class RouteAgent extends BaseAgent {
 
       let points: RoutePointInput[] = [a, b];
       if (routing === "auto-avoid") {
-        const water = findWaterRoute(
+        // Resilient variant: retries long blocked/polar-corridor legs with
+        // latitude caps (Cape Horn / Good Hope / Suez instead of a refused
+        // Bering / Northwest Passage track). Every attempt is still gated by
+        // the router's verify-and-repair.
+        const water = findWaterRouteResilient(
           { lat: a.lat, lon: a.lon },
           { lat: b.lat, lon: b.lon },
           {
@@ -412,6 +440,12 @@ export class RouteAgent extends BaseAgent {
               : {}),
           },
         );
+        if (
+          water.strategy &&
+          strategyRank[water.strategy] > strategyRank[routingStrategy]
+        ) {
+          routingStrategy = water.strategy;
+        }
         if (water.failed === ROUTER_FAILURES.noWaterNearEndpoint) {
           // Input validation, not a plan: the point is genuinely far inland.
           throw new Error(
@@ -602,12 +636,22 @@ export class RouteAgent extends BaseAgent {
       snappedStart === undefined &&
       snappedEnd === undefined;
 
+    // Max |lat| over the FULL returned polyline (turn points AND engine-
+    // interpolated waypoints; covers direct routing and direct fallbacks
+    // too) — the SafetyAgent's high-latitude / seasonal-ice advisory input.
+    const maxAbsLatDeg =
+      Math.round(
+        allWaypoints.reduce((m, wp) => Math.max(m, Math.abs(wp.lat)), 0) * 100,
+      ) / 100;
+
     return {
       waypoints: allWaypoints,
       totalDistance: cumulativeNm,
       estimatedDuration: cumulativeNm / speed,
       type: typeLabel ?? "great_circle",
       routing,
+      ...(routing === "auto-avoid" ? { routingStrategy } : {}),
+      maxAbsLatDeg,
       legs,
       ...(autoChanged
         ? {
@@ -801,6 +845,13 @@ Estimated duration: ${payload.estimatedDuration.toFixed(1)} hours`,
     const extras: string[] = [];
     if (route.routing) {
       extras.push(`🗺️ Routing mode: ${route.routing}`);
+    }
+    if (route.routingStrategy && route.routingStrategy !== "direct") {
+      // Informational wording only (see planning-helpers WORDING CONTRACT):
+      // never "⚠️"/"CAUTION"/etc — this adjustment made the route SAFER.
+      extras.push(
+        `ℹ️ Extended routing engaged (${route.routingStrategy}): the short high-latitude corridor was not usable for this vessel, so the route runs via lower latitudes — expect a substantially longer passage`,
+      );
     }
     if (route.autoAdjusted) {
       const a = route.autoAdjusted;

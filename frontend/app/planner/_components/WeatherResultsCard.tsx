@@ -13,6 +13,44 @@ interface WeatherResultsCardProps {
   destinationLabel: string;
 }
 
+/** Structural subset of PassagePlanningResponse read by the staleness
+ *  aggregator — keeps the helper unit-testable without a full plan. */
+export interface WeatherStalenessSource {
+  weather?: {
+    departure?: { issuedAt?: string; timestamp?: string };
+    destination?: { issuedAt?: string; timestamp?: string };
+  };
+  routeWeather?: { samples?: Array<{ fetchedAt?: string }> } | null;
+}
+
+/**
+ * Oldest weather timestamp (epoch ms) across departure + destination
+ * forecasts AND every route-weather sample's fetchedAt, or null when no
+ * parseable timestamp exists.
+ *
+ * Safety contract: staleness must be judged by the OLDEST data feeding the
+ * plan — a fresh departure forecast must not mask week-old route samples.
+ * Per endpoint the forecast issue time (issuedAt) is preferred over the
+ * response timestamp.
+ */
+export function oldestWeatherTimestampMs(
+  plan: WeatherStalenessSource,
+): number | null {
+  const candidates: Array<string | undefined> = [
+    plan.weather?.departure?.issuedAt ?? plan.weather?.departure?.timestamp,
+    plan.weather?.destination?.issuedAt ?? plan.weather?.destination?.timestamp,
+    ...(plan.routeWeather?.samples ?? []).map((s) => s.fetchedAt),
+  ];
+  let oldest: number | null = null;
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const t = new Date(raw).getTime();
+    if (Number.isNaN(t)) continue;
+    if (oldest === null || t < oldest) oldest = t;
+  }
+  return oldest;
+}
+
 export function WeatherResultsCard({
   passagePlan,
   departureLabel,
@@ -26,14 +64,14 @@ export function WeatherResultsCard({
           2. Weather Conditions
         </CardTitle>
         {/* 3.1 — Weather data timestamp with staleness color coding.
-            Prefer the forecast issue time (issuedAt); fall back to the
-            response timestamp. When neither is present we must NOT imply the
-            data is fresh — surface an explicit "age unknown" warning. */}
+            Aggregates the OLDEST timestamp across departure + destination
+            forecasts and every route-weather sample — fresh endpoint data
+            must not mask older along-route samples. When nothing parseable
+            is present we must NOT imply the data is fresh — surface an
+            explicit "age unknown" warning. */}
         {(() => {
-          const rawTs =
-            passagePlan.weather?.departure?.issuedAt ??
-            passagePlan.weather?.departure?.timestamp;
-          if (!rawTs) {
+          const oldestMs = oldestWeatherTimestampMs(passagePlan);
+          if (oldestMs === null) {
             return (
               <p className="text-xs mt-1 text-destructive">
                 ⚠ Weather data age unknown — verify independently before
@@ -41,15 +79,7 @@ export function WeatherResultsCard({
               </p>
             );
           }
-          const issuedAt = new Date(rawTs);
-          if (Number.isNaN(issuedAt.getTime())) {
-            return (
-              <p className="text-xs mt-1 text-destructive">
-                ⚠ Weather data age unknown — verify independently before
-                relying on this forecast.
-              </p>
-            );
-          }
+          const issuedAt = new Date(oldestMs);
           // oxlint-disable-next-line react-doctor/rendering-hydration-mismatch-time -- intentional client-only staleness clock; output renders inside a suppressHydrationWarning <p>.
           const ageMs = Date.now() - issuedAt.getTime();
           const ageMin = Math.round(ageMs / 60000);

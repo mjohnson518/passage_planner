@@ -1179,6 +1179,436 @@ export interface WireRouteWaypoint {
   gatewayTransitNext?: string;
 }
 
+// ---------------------------------------------------------------------------
+// Stint 6 — time-aligned along-route weather (plan §2.4 / Phase 4).
+// SHARED CONTRACT: the weather agent's get_route_weather tool consumes the
+// sample points built here; plan.routeWeather (assembled below) is consumed
+// by the risk score (forecastCoverage / worst-case fold) and the frontend's
+// RouteWeatherTimeline (frontend/lib/services/passagePlanningService.ts).
+// Invariant 2: never present forecast-grade confidence beyond the horizon —
+// beyond-horizon samples carry NO numbers, and coverage warnings say UNKNOWN,
+// never calm.
+// ---------------------------------------------------------------------------
+
+/** Hard cap the weather agent enforces on get_route_weather samples. */
+export const ROUTE_WEATHER_MAX_SAMPLES = 60;
+
+/** Target spatial spacing between along-route weather samples. */
+export const ROUTE_WEATHER_SAMPLE_SPACING_NM = 200;
+
+/** Target temporal spacing between along-route weather samples. */
+export const ROUTE_WEATHER_SAMPLE_SPACING_HR = 24;
+
+/**
+ * Coverage at or above this fraction keeps the forecast-horizon summary line
+ * at INFO tier; below it the line is ⚠️ tier (matches the risk score's
+ * FORECAST_COVERAGE_GOOD_MIN in agents/safety/src/risk-score.ts, where
+ * coverage < 0.8 caps the weather category at 'marginal').
+ */
+export const ROUTE_WEATHER_COVERAGE_INFO_MIN = 0.8;
+
+/**
+ * Honest warning when along-route sampling could not run at all (tool
+ * failure/timeout, or the route carried no usable per-waypoint ETAs).
+ * ⚠️ tier deliberately: no time-aligned coverage information exists, which
+ * is a caution, not a silent omission.
+ */
+export const ROUTE_WEATHER_SAMPLING_UNAVAILABLE_WARNING =
+  "⚠️ Along-route weather sampling unavailable — endpoint forecasts only; verify conditions along the track independently before departure.";
+
+/** One sample point sent to the weather agent's get_route_weather tool. */
+export interface RouteWeatherSamplePoint {
+  lat: number;
+  lon: number;
+  /** ETA at this point (ISO-8601), chained from the departure time. */
+  etaIso: string;
+  /** Index of the route leg (waypoint i → i+1) this sample lies on. */
+  legIndex: number;
+}
+
+/**
+ * SHARED WIRE CONTRACT (stint 6) — one entry of plan.routeWeather.samples.
+ * Mirrors the frontend's RouteWeatherSample type exactly (legIndex is
+ * REQUIRED there, so the assembler always attaches it).
+ */
+export interface RouteWeatherWireSample {
+  lat: number;
+  lon: number;
+  etaIso: string;
+  legIndex: number;
+  status: "forecast" | "beyond-horizon" | "unavailable";
+  windKt?: number;
+  gustKt?: number;
+  /** Wave height in metres. null when beyond the wave horizon — NEVER 0. */
+  waveM?: number | null;
+  waveStatus?: "forecast" | "beyond-wave-horizon";
+  source?: "noaa" | "openmeteo";
+  fetchedAt?: string;
+  horizonEndIso?: string;
+}
+
+/** SHARED WIRE CONTRACT (stint 6) — plan.routeWeather. */
+export interface RouteWeatherBlock {
+  samples: RouteWeatherWireSample[];
+  coverage: {
+    /** 0..1, time-weighted by sample interval. */
+    fraction: number;
+    /** ETA of the first sample past the forecast horizon (ISO-8601). */
+    firstBeyondIso?: string;
+  };
+  /** Worst case over COVERED samples only — beyond-horizon hours are
+   *  unknown, not calm, and are deliberately excluded from the maxima. */
+  worstCase: {
+    maxWindKt?: number;
+    maxGustKt?: number;
+    maxWaveM?: number;
+    basis: "covered-samples-only";
+  };
+}
+
+/**
+ * Build the get_route_weather sample points from the route agent's FINAL
+ * waypoint list (per-waypoint ETAs required — this is the whole point of
+ * time-aligned sampling).
+ *
+ * Selection: one sample every ~ROUTE_WEATHER_SAMPLE_SPACING_NM of cumulative
+ * distance OR every ~ROUTE_WEATHER_SAMPLE_SPACING_HR of ETA — whichever
+ * criterion yields MORE samples governs — then thinned evenly to
+ * `maxSamples`, ALWAYS keeping the exact first and last waypoints.
+ * Samples between waypoints are interpolated linearly (antimeridian-aware
+ * longitude), EXCEPT inside a marked gateway-transit leg (canal): a target
+ * falling strictly inside a canal snaps to the transit's exit waypoint —
+ * interpolated mid-canal positions are on land by definition.
+ *
+ * Fail-honest: returns [] when fewer than 2 usable waypoints exist or the
+ * first/last waypoint carries no parseable ETA (cannot time-align without a
+ * clock). Missing INTERIOR ETAs are interpolated by distance between the
+ * nearest timed neighbours; non-monotonic ETAs are clamped forward.
+ */
+export function buildRouteWeatherSamples(
+  routeWaypoints: unknown,
+  maxSamples: number = ROUTE_WEATHER_MAX_SAMPLES,
+): RouteWeatherSamplePoint[] {
+  const pts = (Array.isArray(routeWaypoints) ? routeWaypoints : [])
+    .map((wp: any) => ({
+      lat: Number(wp?.latitude ?? wp?.lat),
+      lon: Number(wp?.longitude ?? wp?.lon ?? wp?.lng),
+      etaMs:
+        wp?.eta !== undefined && wp?.eta !== null
+          ? new Date(wp.eta as string | number | Date).getTime()
+          : NaN,
+      // Route agent marks the CANAL leg from this waypoint to the next with
+      // `gatewayTransit` (internal) / `gatewayTransitNext` (wire).
+      gatewayLegNext: !!(wp?.gatewayTransit || wp?.gatewayTransitNext),
+    }))
+    .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon));
+  if (pts.length < 2) return [];
+  if (
+    !Number.isFinite(pts[0].etaMs) ||
+    !Number.isFinite(pts[pts.length - 1].etaMs)
+  ) {
+    return [];
+  }
+
+  // Cumulative great-circle distance (nm) along the polyline.
+  const cumNm: number[] = [0];
+  for (let i = 1; i < pts.length; i++) {
+    cumNm.push(
+      cumNm[i - 1] +
+        haversineNm(pts[i - 1].lat, pts[i - 1].lon, pts[i].lat, pts[i].lon),
+    );
+  }
+
+  // Fill missing INTERIOR ETAs by distance interpolation between the nearest
+  // timed neighbours, then clamp forward so time never runs backwards.
+  for (let i = 1; i < pts.length - 1; i++) {
+    if (Number.isFinite(pts[i].etaMs)) continue;
+    let j = i + 1;
+    while (j < pts.length - 1 && !Number.isFinite(pts[j].etaMs)) j++;
+    const prev = i - 1;
+    const spanNm = cumNm[j] - cumNm[prev];
+    for (let k = i; k < j; k++) {
+      const f =
+        spanNm > 0
+          ? (cumNm[k] - cumNm[prev]) / spanNm
+          : (k - prev) / (j - prev);
+      pts[k].etaMs = pts[prev].etaMs + f * (pts[j].etaMs - pts[prev].etaMs);
+    }
+    i = j - 1;
+  }
+  for (let i = 1; i < pts.length; i++) {
+    pts[i].etaMs = Math.max(pts[i].etaMs, pts[i - 1].etaMs);
+  }
+
+  const totalNm = cumNm[cumNm.length - 1];
+  const totalHr = (pts[pts.length - 1].etaMs - pts[0].etaMs) / MS_PER_HOUR;
+  const intervalsByDist =
+    totalNm > 0 ? Math.ceil(totalNm / ROUTE_WEATHER_SAMPLE_SPACING_NM) : 0;
+  const intervalsByTime =
+    totalHr > 0 ? Math.ceil(totalHr / ROUTE_WEATHER_SAMPLE_SPACING_HR) : 0;
+  // Whichever criterion yields MORE samples governs; even thinning to the
+  // cap happens by simply widening the interval (never dropping endpoints).
+  const cap = Math.max(1, Math.floor(maxSamples) - 1);
+  const intervals = Math.min(
+    cap,
+    Math.max(1, intervalsByDist, intervalsByTime),
+  );
+  // Parametrize along the governing metric.
+  const metric =
+    intervalsByTime >= intervalsByDist && totalHr > 0
+      ? pts.map((p) => p.etaMs - pts[0].etaMs)
+      : cumNm;
+  const total = metric[metric.length - 1];
+
+  const out: RouteWeatherSamplePoint[] = [];
+  const push = (
+    lat: number,
+    lon: number,
+    etaMs: number,
+    legIndex: number,
+  ): void => {
+    const last = out[out.length - 1];
+    const etaIso = new Date(etaMs).toISOString();
+    if (
+      last &&
+      last.lat === lat &&
+      last.lon === lon &&
+      last.etaIso === etaIso
+    ) {
+      return; // gateway snapping / zero-span legs can duplicate points
+    }
+    out.push({ lat, lon, etaIso, legIndex });
+  };
+
+  let leg = 0;
+  for (let k = 0; k <= intervals; k++) {
+    if (k === 0) {
+      push(pts[0].lat, pts[0].lon, pts[0].etaMs, 0);
+      continue;
+    }
+    if (k === intervals) {
+      const lastIdx = pts.length - 1;
+      push(
+        pts[lastIdx].lat,
+        pts[lastIdx].lon,
+        pts[lastIdx].etaMs,
+        pts.length - 2,
+      );
+      continue;
+    }
+    const v = (k / intervals) * total;
+    while (leg < pts.length - 2 && metric[leg + 1] < v) leg++;
+    const span = metric[leg + 1] - metric[leg];
+    let frac = span > 0 ? (v - metric[leg]) / span : 0;
+    frac = Math.min(1, Math.max(0, frac));
+    // Skip gateway-transit leg INTERIORS: an interpolated mid-canal position
+    // is on land by definition — snap to the transit exit instead.
+    if (pts[leg].gatewayLegNext && frac > 0 && frac < 1) frac = 1;
+    const lat = pts[leg].lat + frac * (pts[leg + 1].lat - pts[leg].lat);
+    let dLon = pts[leg + 1].lon - pts[leg].lon;
+    if (dLon > 180) dLon -= 360;
+    else if (dLon < -180) dLon += 360;
+    let lon = pts[leg].lon + frac * dLon;
+    if (lon > 180) lon -= 360;
+    else if (lon < -180) lon += 360;
+    const etaMs = pts[leg].etaMs + frac * (pts[leg + 1].etaMs - pts[leg].etaMs);
+    push(lat, lon, etaMs, leg);
+  }
+  return out;
+}
+
+/**
+ * Assemble plan.routeWeather from the sample points we requested and the
+ * weather agent's get_route_weather result (MCP envelope
+ * { content: [{type:'text'},{type:'data', data:{samples, coverage}}] }).
+ *
+ * Returns null when the tool failed, errored, or returned no usable payload
+ * — the caller must then emit ROUTE_WEATHER_SAMPLING_UNAVAILABLE_WARNING
+ * (absence is honest, silence is not).
+ *
+ * Sanitation is fail-honest: unknown statuses degrade to 'unavailable';
+ * wave data survives only when waveStatus is 'forecast' AND waveM is finite
+ * (never 0-fabricated); worstCase maxima are computed over covered
+ * ('forecast') samples ONLY and the basis is marked.
+ */
+export function assembleRouteWeatherBlock(
+  requested: readonly RouteWeatherSamplePoint[],
+  toolResult: unknown,
+): RouteWeatherBlock | null {
+  if (!toolResult || (toolResult as any).isError) return null;
+  const data =
+    (toolResult as any)?.content?.find?.((c: any) => c?.type === "data")
+      ?.data ?? null;
+  const rawSamples = Array.isArray(data?.samples) ? data.samples : null;
+  if (!rawSamples || rawSamples.length === 0) return null;
+  const fraction = Number(data?.coverage?.fraction);
+  if (!Number.isFinite(fraction)) return null;
+
+  const samples: RouteWeatherWireSample[] = rawSamples.map(
+    (s: any, i: number) => {
+      const req = requested[Math.min(i, Math.max(0, requested.length - 1))];
+      const status: RouteWeatherWireSample["status"] =
+        s?.status === "forecast" ||
+        s?.status === "beyond-horizon" ||
+        s?.status === "unavailable"
+          ? s.status
+          : "unavailable";
+      const wire: RouteWeatherWireSample = {
+        lat: Number.isFinite(Number(s?.lat)) ? Number(s.lat) : (req?.lat ?? 0),
+        lon: Number.isFinite(Number(s?.lon)) ? Number(s.lon) : (req?.lon ?? 0),
+        etaIso: typeof s?.etaIso === "string" ? s.etaIso : (req?.etaIso ?? ""),
+        legIndex: req?.legIndex ?? 0,
+        status,
+      };
+      if (status === "forecast") {
+        if (Number.isFinite(s?.windKt)) wire.windKt = s.windKt;
+        if (Number.isFinite(s?.gustKt)) wire.gustKt = s.gustKt;
+        if (
+          s?.waveStatus === "forecast" &&
+          typeof s?.waveM === "number" &&
+          Number.isFinite(s.waveM)
+        ) {
+          wire.waveM = s.waveM;
+          wire.waveStatus = "forecast";
+        } else {
+          // Beyond the (shorter) wave horizon: null, NEVER 0.
+          wire.waveM = null;
+          wire.waveStatus = "beyond-wave-horizon";
+        }
+      }
+      if (s?.source === "noaa" || s?.source === "openmeteo") {
+        wire.source = s.source;
+      }
+      if (typeof s?.fetchedAt === "string") wire.fetchedAt = s.fetchedAt;
+      if (typeof s?.horizonEndIso === "string") {
+        wire.horizonEndIso = s.horizonEndIso;
+      }
+      return wire;
+    },
+  );
+
+  const coverage: RouteWeatherBlock["coverage"] = {
+    fraction: Math.min(1, Math.max(0, fraction)),
+  };
+  if (typeof data?.coverage?.firstBeyondIso === "string") {
+    coverage.firstBeyondIso = data.coverage.firstBeyondIso;
+  }
+
+  const worstCase: RouteWeatherBlock["worstCase"] = {
+    basis: "covered-samples-only",
+  };
+  for (const s of samples) {
+    if (s.status !== "forecast") continue;
+    if (
+      s.windKt !== undefined &&
+      (worstCase.maxWindKt === undefined || s.windKt > worstCase.maxWindKt)
+    ) {
+      worstCase.maxWindKt = s.windKt;
+    }
+    if (
+      s.gustKt !== undefined &&
+      (worstCase.maxGustKt === undefined || s.gustKt > worstCase.maxGustKt)
+    ) {
+      worstCase.maxGustKt = s.gustKt;
+    }
+    if (
+      typeof s.waveM === "number" &&
+      s.waveStatus === "forecast" &&
+      (worstCase.maxWaveM === undefined || s.waveM > worstCase.maxWaveM)
+    ) {
+      worstCase.maxWaveM = s.waveM;
+    }
+  }
+
+  return { samples, coverage, worstCase };
+}
+
+/**
+ * Summary-warning line for partial forecast coverage. null when coverage is
+ * complete (or routeWeather absent — the caller handles that case with the
+ * sampling-unavailable warning instead).
+ *
+ * Tier: coverage ≥ 0.8 ⇒ INFO ('⏳ …'); < 0.8 ⇒ caution ('⚠️ ⏳ …').
+ * WORDING CONTRACT: must never contain "CRITICAL" or "DO NOT DEPART/PROCEED"
+ * — partial coverage alone must not trip the risk-coherence backstop or
+ * deriveGoNoGo's critical matcher (the risk score's coverage cap already
+ * drives CAUTION through the marginal rule). Guarded by tests.
+ *
+ * The "through <date>" clause prefers the actual forecast end (max
+ * horizonEndIso over covered samples), then the last covered sample's ETA,
+ * then coverage.firstBeyondIso — the same preference order as the frontend's
+ * timeline divider. The displayed percentage never rounds UP to 100%.
+ */
+export function buildForecastHorizonWarning(
+  routeWeather: RouteWeatherBlock | null | undefined,
+): string | null {
+  if (!routeWeather) return null;
+  const fraction = routeWeather.coverage?.fraction;
+  if (!Number.isFinite(fraction) || fraction >= 1) return null;
+  const pct = Math.max(0, Math.min(99, Math.floor(fraction * 100)));
+
+  let endIso: string | undefined;
+  for (const s of routeWeather.samples ?? []) {
+    if (s?.status !== "forecast") continue;
+    const candidate = s.horizonEndIso ?? s.etaIso;
+    if (typeof candidate !== "string") continue;
+    if (!endIso || new Date(candidate).getTime() > new Date(endIso).getTime()) {
+      endIso = candidate;
+    }
+  }
+  if (!endIso && typeof routeWeather.coverage?.firstBeyondIso === "string") {
+    endIso = routeWeather.coverage.firstBeyondIso;
+  }
+  const endMs = endIso ? new Date(endIso).getTime() : NaN;
+  const throughClause = Number.isFinite(endMs)
+    ? ` (through ${new Date(endMs).toISOString().slice(0, 10)})`
+    : "";
+  const tier = fraction >= ROUTE_WEATHER_COVERAGE_INFO_MIN ? "" : "⚠️ ";
+  return (
+    `${tier}⏳ Forecast horizon: real forecast data covers ${pct}% of this passage${throughClause}. ` +
+    "Conditions beyond are UNKNOWN — plan conservative reserves and re-check underway."
+  );
+}
+
+/** metres → feet, matching buildRiskInput's M_TO_FT. */
+const ROUTE_WEATHER_M_TO_FT = 3.28084;
+
+/**
+ * Fold plan.routeWeather into the risk-score's weather inputs:
+ *  - worst-case wind/gust (kt) and wave (converted m → FT, RiskInput's wave
+ *    unit) over COVERED samples only, for Math.max-ing with the endpoint
+ *    worst case (worst of endpoints AND covered route samples);
+ *  - forecastCoverage (clamped 0..1) + firstBeyondIso for the score's
+ *    coverage cap (coverage < 0.8 ⇒ weather at best 'marginal').
+ * Absent/invalid routeWeather returns {} — legacy behavior unchanged.
+ */
+export function foldRouteWeatherForRisk(
+  routeWeather: RouteWeatherBlock | null | undefined,
+): {
+  maxWindKt?: number;
+  maxGustKt?: number;
+  maxWaveFt?: number;
+  forecastCoverage?: number;
+  firstBeyondIso?: string;
+} {
+  if (!routeWeather) return {};
+  const out: ReturnType<typeof foldRouteWeatherForRisk> = {};
+  const wc = routeWeather.worstCase ?? ({} as RouteWeatherBlock["worstCase"]);
+  if (Number.isFinite(wc.maxWindKt)) out.maxWindKt = wc.maxWindKt;
+  if (Number.isFinite(wc.maxGustKt)) out.maxGustKt = wc.maxGustKt;
+  if (Number.isFinite(wc.maxWaveM)) {
+    out.maxWaveFt = (wc.maxWaveM as number) * ROUTE_WEATHER_M_TO_FT;
+  }
+  const fraction = routeWeather.coverage?.fraction;
+  if (Number.isFinite(fraction)) {
+    out.forecastCoverage = Math.min(1, Math.max(0, fraction as number));
+  }
+  if (typeof routeWeather.coverage?.firstBeyondIso === "string") {
+    out.firstBeyondIso = routeWeather.coverage.firstBeyondIso;
+  }
+  return out;
+}
+
 /**
  * A routed waypoint is labelled 'user-waypoint' when it sits within this
  * many degrees (lat AND lon, antimeridian-aware) of a waypoint the mariner
