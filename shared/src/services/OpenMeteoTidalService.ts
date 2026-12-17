@@ -17,26 +17,26 @@
  *   still enforced by the orchestrator.
  */
 
-import { Logger } from "pino";
-import axios, { AxiosInstance } from "axios";
-import CircuitBreaker from "opossum";
-import { CacheManager } from "./CacheManager";
-import { CircuitBreakerFactory } from "./resilience/circuit-breaker";
-import { TIDAL_CACHE_TTL_S } from "../constants/safety-thresholds";
+import { Logger } from 'pino';
+import axios, { AxiosInstance } from 'axios';
+import CircuitBreaker from 'opossum';
+import { CacheManager } from './CacheManager';
+import { CircuitBreakerFactory } from './resilience/circuit-breaker';
+import { TIDAL_CACHE_TTL_S } from '../constants/safety-thresholds';
 
-const MARINE_API = "https://marine-api.open-meteo.com/v1/marine";
+const MARINE_API = 'https://marine-api.open-meteo.com/v1/marine';
 
 export interface ModelledTidePrediction {
   t: Date;
   v: number; // height above MSL, metres
-  type: "H" | "L"; // High or Low water
+  type: 'H' | 'L'; // High or Low water
 }
 
 export interface ModelledTideForecast {
   latitude: number;
   longitude: number;
   predictions: ModelledTidePrediction[];
-  source: "OpenMeteo (modelled)";
+  source: 'OpenMeteo (modelled)';
   fetchedAt: Date;
   /** Modelled tides are global but lower accuracy than local stations. */
   modelled: true;
@@ -61,10 +61,10 @@ export class OpenMeteoTidalService {
     this.logger = logger;
     this.http = axios.create({
       timeout: 15000,
-      headers: { "User-Agent": "Helmwise/1.0 (https://helmwise.co)" },
+      headers: { 'User-Agent': 'Helmwise/1.0 (https://helmwise.co)' },
     });
     this.tideBreaker = CircuitBreakerFactory.create(
-      "openmeteo:tide",
+      'openmeteo:tide',
       (params: Record<string, unknown>) =>
         this.http.get(MARINE_API, { params }).then((r) => r.data),
       { timeout: 15000 },
@@ -75,8 +75,15 @@ export class OpenMeteoTidalService {
     latitude: number,
     longitude: number,
     forecastDays = 7,
+    startDate?: Date,
   ): Promise<ModelledTideForecast> {
-    const cacheKey = `openmeteo:tide:${latitude.toFixed(3)}:${longitude.toFixed(3)}:${forecastDays}`;
+    const start = startDate ?? new Date();
+    const end = new Date(
+      start.getTime() + Math.max(1, Math.min(forecastDays, 10)) * 24 * 60 * 60 * 1000,
+    );
+    const startIso = start.toISOString().slice(0, 10);
+    const endIso = end.toISOString().slice(0, 10);
+    const cacheKey = `openmeteo:tide:${latitude.toFixed(3)}:${longitude.toFixed(3)}:${startIso}:${endIso}`;
     // Empty cached forecasts (pre-guard entries) are treated as a miss.
     const cached = await this.cache.get<ModelledTideForecast>(cacheKey);
     if (cached && (cached.predictions?.length ?? 0) > 0) {
@@ -90,18 +97,16 @@ export class OpenMeteoTidalService {
       };
     }
 
-    // SAFETY: request UTC, not `auto`. With timezone=auto Open-Meteo returns
-    // location-local timestamps WITHOUT an offset (e.g. "2026-07-05T14:00");
-    // `new Date()` would then parse them in the SERVER's timezone, shifting
-    // every high/low water by the location's UTC offset — a "high water 14:00
-    // when it's really 12:30" grounding hazard. In UTC we append "Z" so Dates
-    // are unambiguous.
+    // SAFETY: request explicit UTC start_date/end_date so future departure
+    // windows are anchored to the actual passage date, never blindly "today".
     const data = (await this.tideBreaker.fire({
       latitude,
       longitude,
-      hourly: "sea_level_height_msl",
-      timezone: "UTC",
-      forecast_days: forecastDays,
+      hourly: 'sea_level_height_msl',
+      timezone: 'UTC',
+      start_date: startIso,
+      end_date: endIso,
+      ...(process.env.OPEN_METEO_API_KEY ? { apikey: process.env.OPEN_METEO_API_KEY } : {}),
     })) as {
       hourly?: { time?: string[]; sea_level_height_msl?: (number | null)[] };
     };
@@ -115,12 +120,12 @@ export class OpenMeteoTidalService {
       latitude,
       longitude,
       predictions,
-      source: "OpenMeteo (modelled)",
+      source: 'OpenMeteo (modelled)',
       fetchedAt: new Date(),
       modelled: true,
       caveat:
-        "Modelled global tide — within ±0.2m of measured for most open coast. " +
-        "For shoal-water passages or harbour entry, cross-check a local tide table.",
+        'Modelled global tide — within ±0.2m of measured for most open coast. ' +
+        'For shoal-water passages or harbour entry, cross-check a local tide table.',
     };
 
     // Never cache a forecast with zero resolvable highs/lows — an empty entry
@@ -131,7 +136,7 @@ export class OpenMeteoTidalService {
     } else {
       this.logger.warn(
         { latitude, longitude },
-        "Modelled tide forecast has no highs/lows — not caching empty result",
+        'Modelled tide forecast has no highs/lows — not caching empty result',
       );
     }
     return forecast;
@@ -180,10 +185,10 @@ export class OpenMeteoTidalService {
 
       // Rising then falling => the previous sample (i-1) is a high water.
       if (prevSlope === 1 && slope === -1) {
-        result.push({ t: this.parseUtc(times[i - 1]), v: prev, type: "H" });
+        result.push({ t: this.parseUtc(times[i - 1]), v: prev, type: 'H' });
       } else if (prevSlope === -1 && slope === 1) {
         // Falling then rising => the previous sample is a low water.
-        result.push({ t: this.parseUtc(times[i - 1]), v: prev, type: "L" });
+        result.push({ t: this.parseUtc(times[i - 1]), v: prev, type: 'L' });
       }
       prevSlope = slope;
     }
@@ -191,7 +196,7 @@ export class OpenMeteoTidalService {
     if (result.length === 0) {
       this.logger.warn(
         { samples: heights.length },
-        "OpenMeteo modelled tide series yielded no detectable highs/lows",
+        'OpenMeteo modelled tide series yielded no detectable highs/lows',
       );
     }
 

@@ -1,10 +1,12 @@
 # Helmwise
 
-**AI-powered passage planning for safer sailing.**
+**Neuro-symbolic multi-agent AI passage planning for safer sailing.**
 
-Helmwise is a production-ready SaaS platform that helps sailors plan safer, smarter passages using real-time weather, tidal, and marine safety data.
+Helmwise combines deterministic, fail-closed maritime engines (land-avoidance routing, vertical-datum depth checks, MetOcean/tidal analysis, and safety invariants) with OpenRouter-powered specialized AI agents that interpret multi-model forecasts, audit compound risks, and produce plain-English skipper briefings.
 
-🌐 **Live:** [helmwise.co](https://helmwise.co)
+> **Important Navigation Notice:** Helmwise is a passage-planning decision support tool — **NOT FOR PRIMARY NAVIGATION**. Always verify waypoints, depths, vertical datums, tides, and hazards against official hydrographic charts and current Notices to Mariners (SOLAS Ch. V Reg. 34).
+
+🌐 **Web:** [helmwise.co](https://helmwise.co)
 
 ## Features
 
@@ -74,16 +76,17 @@ Helmwise treats safety as a first-class constraint, not a feature. Key design de
 
 All safety thresholds live in `shared/src/constants/safety-thresholds.ts` — the single source of truth across all agents.
 
-## Pricing
+## Pricing (Hybrid Model)
 
-| Tier       | Price   | Passages  | Forecast | Features                                                                               |
-| ---------- | ------- | --------- | -------- | -------------------------------------------------------------------------------------- |
-| Free       | $0      | 2/month   | 3 days   | Basic planning, weather, tidal, basic route, GPX export                                |
-| Premium    | $19/mo  | Unlimited | 7 days   | Advanced agents, GPX/PDF/KML export, top-up packs, email support                       |
-| Pro        | $49/mo  | Unlimited | 10 days  | + Fleet management (5 members), API access (1000 req/day), custom agents, priority SLA |
-| Enterprise | Contact | Unlimited | 14 days  | + Unlimited fleet, white-label, dedicated support                                      |
+| Tier                      | Price               | Passages      | Forecast   | Highlights                                                                   |
+| ------------------------- | ------------------- | ------------- | ---------- | ---------------------------------------------------------------------------- |
+| **Harbor (Free)**         | $0                  | 2 / month     | 3 days     | Fail-closed safety kernel, coastal routing, basic GPX export                 |
+| **Voyage Pass (Credits)** | $15 (3) / $39 (10)  | Pay-as-you-go | 10 days    | Full 5-agent AI briefing + multi-model routing per passage (no subscription) |
+| **Offshore Cruiser**      | $149/yr or $19/mo   | Unlimited     | 10–16 days | All 5 AI agents, weather/polar routing, offline cockpit packets, 3 vessels   |
+| **Pro Skipper & Fleet**   | $79/mo + $19/vessel | Unlimited     | 16 days    | Multi-vessel fleet, crew certs, sat-comm tracking, governed REST API         |
+| **Enterprise**            | Custom              | Unlimited     | 16 days    | Unlimited fleets, SSO, custom safety policies, white-label briefings         |
 
-Limits are enforced from `shared/src/plans.ts` — the single source of truth. Top-up packs let Free / Premium users purchase additional passages without upgrading tiers.
+Entitlements are enforced server-side from `shared/src/plans.ts` via `EntitlementService`.
 
 ## Tech Stack
 
@@ -97,16 +100,15 @@ Limits are enforced from `shared/src/plans.ts` — the single source of truth. T
 - **Resilience:** Opossum circuit breakers around every outbound provider (NOAA, Open-Meteo, NDBC, Nominatim); fail-loud refresh of forecasts >1h old
 - **Observability:** Pino structured logging with secret redaction, Sentry error tracking on both frontend and orchestrator
 
-## Security Highlights
+## Security & Safety Controls
 
-- Rate limiting on all auth endpoints (5 attempts / 15 min; fail-closed when Redis unavailable)
-- Rate limiting middleware applied to all authenticated routes
-- Zod input validation on signup/login; schemas in place for all POST/PUT routes
-- WebSocket connections rate-limited (5/IP/min) with 10-second auth timeout
-- JWT secret required at startup in production; random fallback only in development
-- API keys stored as HMAC-SHA256 hashes
-- CSRF double-submit cookie protection
-- Strict security headers (HSTS, CSP, CORP, COEP, COOP)
+- Row-Level Security (`ENABLE` + `FORCE ROW LEVEL SECURITY`) across public user, billing, fleet, and safety tables (`028_overhaul_rls_and_security_lockdown.sql`)
+- Trigger-protected privileged columns on `profiles` preventing client self-promotion
+- All system/hazard/coastline write policies strictly scoped `TO service_role`
+- Unified `@supabase/ssr` httpOnly cookie session + same-origin BFF proxy with server-side Bearer forwarding
+- Security headers (Helmet CSP, HSTS, `X-Frame-Options`, `nosniff`, `Referrer-Policy`) on both Next.js and Express
+- Tiered, fail-closed Redis rate limiting + JWT verification required at startup in production
+- API keys stored as HMAC-SHA256 hashes with server-enforced tier caps
 
 ## Deployment
 

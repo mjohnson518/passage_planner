@@ -17,13 +17,13 @@
  * `start()` becomes the production entry point. Until then it's the test-only path.
  */
 
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { Logger } from "pino";
-import { EventEmitter } from "events";
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { Logger } from 'pino';
+import { EventEmitter } from 'events';
 
 export interface HealthStatus {
-  status: "healthy" | "unhealthy" | "degraded";
+  status: 'healthy' | 'unhealthy' | 'degraded';
   lastCheck: Date;
   uptime: number;
   memoryUsage: NodeJS.MemoryUsage;
@@ -73,8 +73,8 @@ export abstract class BaseAgent extends EventEmitter {
     // Set up error tracking
     this.server.onerror = (error) => {
       this.errorCount++;
-      this.logger.error({ error, agent: this.config.name }, "Agent error");
-      this.emit("error", error);
+      this.logger.error({ error, agent: this.config.name }, 'Agent error');
+      this.emit('error', error);
     };
 
     // Start health checks if configured
@@ -99,10 +99,10 @@ export abstract class BaseAgent extends EventEmitter {
       this.logger.info(`${this.config.name} agent started successfully`);
 
       // Set up graceful shutdown
-      process.on("SIGINT", () => this.shutdown());
-      process.on("SIGTERM", () => this.shutdown());
+      process.on('SIGINT', () => this.shutdown());
+      process.on('SIGTERM', () => this.shutdown());
     } catch (error) {
-      this.logger.error({ error }, "Failed to start agent");
+      this.logger.error({ error }, 'Failed to start agent');
       throw error;
     }
   }
@@ -117,24 +117,21 @@ export abstract class BaseAgent extends EventEmitter {
       this.requestCount > 0 ? this.totalResponseTime / this.requestCount : 0;
 
     // Determine overall status
-    let status: "healthy" | "unhealthy" | "degraded" = "healthy";
+    let status: 'healthy' | 'unhealthy' | 'degraded' = 'healthy';
 
     // Check error rate
     if (this.config.maxErrors && this.errorCount > this.config.maxErrors) {
-      status = "unhealthy";
+      status = 'unhealthy';
     }
 
     // Check memory usage
-    if (
-      this.config.maxMemoryUsage &&
-      memoryUsage.heapUsed > this.config.maxMemoryUsage
-    ) {
-      status = status === "unhealthy" ? "unhealthy" : "degraded";
+    if (this.config.maxMemoryUsage && memoryUsage.heapUsed > this.config.maxMemoryUsage) {
+      status = status === 'unhealthy' ? 'unhealthy' : 'degraded';
     }
 
     // Check if agent is responsive
     if (this.isShuttingDown) {
-      status = "unhealthy";
+      status = 'unhealthy';
     }
 
     return {
@@ -160,12 +157,12 @@ export abstract class BaseAgent extends EventEmitter {
   private startHealthChecks() {
     this.healthCheckInterval = setInterval(() => {
       const health = this.getHealthStatus();
-      this.emit("health", health);
+      this.emit('health', health);
 
-      if (health.status === "unhealthy") {
-        this.logger.error({ health }, "Agent is unhealthy");
-      } else if (health.status === "degraded") {
-        this.logger.warn({ health }, "Agent is degraded");
+      if (health.status === 'unhealthy') {
+        this.logger.error({ health }, 'Agent is unhealthy');
+      } else if (health.status === 'degraded') {
+        this.logger.warn({ health }, 'Agent is degraded');
       }
     }, this.config.healthCheckInterval!);
   }
@@ -186,20 +183,22 @@ export abstract class BaseAgent extends EventEmitter {
     if (this.isShuttingDown) return;
 
     this.isShuttingDown = true;
-    this.logger.info("Shutting down agent...");
+    this.logger.info('Shutting down agent...');
 
     // Stop health checks
     if (this.healthCheckInterval) {
       clearInterval(this.healthCheckInterval);
     }
 
-    // Close server
-    await this.server.close();
+    // Close server (safe no-op if not connected to stdio transport)
+    try {
+      await this.server.close();
+    } catch {
+      // ignore if transport was never started in in-process mode
+    }
 
-    // Emit shutdown event
-    this.emit("shutdown");
-
-    process.exit(0);
+    // Emit shutdown event — caller (orchestrator or standalone CLI) owns process lifecycle.
+    this.emit('shutdown');
   }
 
   /**

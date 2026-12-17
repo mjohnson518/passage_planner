@@ -19,10 +19,10 @@
  *   not return a silent fallback shape from this layer.
  */
 
-import { Logger } from "pino";
-import axios, { AxiosInstance } from "axios";
-import CircuitBreaker from "opossum";
-import { CacheManager } from "./CacheManager";
+import { Logger } from 'pino';
+import axios, { AxiosInstance } from 'axios';
+import CircuitBreaker from 'opossum';
+import { CacheManager } from './CacheManager';
 import {
   MarineWeatherForecast,
   WeatherPeriod,
@@ -30,12 +30,12 @@ import {
   WindData,
   VisibilityData,
   rehydrateMarineForecast,
-} from "./NOAAWeatherService";
-import { CircuitBreakerFactory } from "./resilience/circuit-breaker";
-import { WEATHER_CACHE_TTL_S } from "../constants/safety-thresholds";
+} from './NOAAWeatherService';
+import { CircuitBreakerFactory } from './resilience/circuit-breaker';
+import { WEATHER_CACHE_TTL_S } from '../constants/safety-thresholds';
 
-const WEATHER_API = "https://api.open-meteo.com/v1/forecast";
-const MARINE_API = "https://marine-api.open-meteo.com/v1/marine";
+const WEATHER_API = 'https://api.open-meteo.com/v1/forecast';
+const MARINE_API = 'https://marine-api.open-meteo.com/v1/marine';
 
 /**
  * Open-Meteo hard-caps `forecast_days` at 16 (wind/weather); its wave models
@@ -53,9 +53,9 @@ export function clampOpenMeteoForecastDays(days: number): number {
 // view (R1). Keeping the list short and curated — three is a useful number
 // for sailor cognitive load; more would surface noise.
 export const MULTI_MODEL_DEFAULT: ReadonlyArray<string> = [
-  "gfs_seamless",
-  "ecmwf_ifs025",
-  "icon_seamless",
+  'gfs_seamless',
+  'ecmwf_ifs025',
+  'icon_seamless',
 ];
 
 export interface ModelTimeseries {
@@ -99,16 +99,16 @@ export class OpenMeteoWeatherService {
     this.logger = logger;
     this.http = axios.create({
       timeout: 15000,
-      headers: { "User-Agent": "Helmwise/1.0 (https://helmwise.co)" },
+      headers: { 'User-Agent': 'Helmwise/1.0 (https://helmwise.co)' },
     });
     this.weatherBreaker = CircuitBreakerFactory.create(
-      "openmeteo:weather",
+      'openmeteo:weather',
       (params: Record<string, unknown>) =>
         this.http.get(WEATHER_API, { params }).then((r) => r.data),
       { timeout: 15000 },
     );
     this.marineBreaker = CircuitBreakerFactory.create(
-      "openmeteo:marine",
+      'openmeteo:marine',
       (params: Record<string, unknown>) =>
         this.http.get(MARINE_API, { params }).then((r) => r.data),
       { timeout: 15000 },
@@ -137,7 +137,7 @@ export class OpenMeteoWeatherService {
         // continue with weather-only data so we still produce a forecast.
         this.logger.warn(
           { err, latitude, longitude },
-          "Open-Meteo marine endpoint failed; returning wind/weather only",
+          'Open-Meteo marine endpoint failed; returning wind/weather only',
         );
         return null;
       }),
@@ -149,50 +149,46 @@ export class OpenMeteoWeatherService {
     return forecast;
   }
 
-  private async fetchWeather(
-    latitude: number,
-    longitude: number,
-    forecastDays: number,
-  ) {
+  private async fetchWeather(latitude: number, longitude: number, forecastDays: number) {
     return this.weatherBreaker.fire({
       latitude,
       longitude,
       hourly: [
-        "temperature_2m",
-        "precipitation_probability",
-        "wind_speed_10m",
-        "wind_direction_10m",
-        "wind_gusts_10m",
-        "visibility",
-        "weather_code",
-      ].join(","),
-      wind_speed_unit: "kn",
-      temperature_unit: "fahrenheit",
+        'temperature_2m',
+        'precipitation_probability',
+        'wind_speed_10m',
+        'wind_direction_10m',
+        'wind_gusts_10m',
+        'visibility',
+        'weather_code',
+        'pressure_msl',
+        'cape',
+      ].join(','),
+      ...(process.env.OPEN_METEO_API_KEY ? { apikey: process.env.OPEN_METEO_API_KEY } : {}),
+      wind_speed_unit: 'kn',
+      temperature_unit: 'fahrenheit',
       // Request UTC (not `auto`): `auto` returns naive local strings with no
       // offset, so `new Date(t)` reinterprets them in the server's timezone and
       // the freshness/window comparisons drift. We append `Z` on parse.
-      timezone: "UTC",
+      timezone: 'UTC',
       forecast_days: forecastDays,
     });
   }
 
-  private async fetchMarine(
-    latitude: number,
-    longitude: number,
-    forecastDays: number,
-  ) {
+  private async fetchMarine(latitude: number, longitude: number, forecastDays: number) {
     return this.marineBreaker.fire({
       latitude,
       longitude,
       hourly: [
-        "wave_height",
-        "wave_direction",
-        "wave_period",
-        "wind_wave_height",
-        "swell_wave_height",
-        "swell_wave_period",
-      ].join(","),
-      timezone: "UTC",
+        'wave_height',
+        'wave_direction',
+        'wave_period',
+        'wind_wave_height',
+        'swell_wave_height',
+        'swell_wave_period',
+      ].join(','),
+      ...(process.env.OPEN_METEO_API_KEY ? { apikey: process.env.OPEN_METEO_API_KEY } : {}),
+      timezone: 'UTC',
       forecast_days: forecastDays,
     });
   }
@@ -219,7 +215,7 @@ export class OpenMeteoWeatherService {
         startTime: start,
         endTime: new Date(start.getTime() + 60 * 60 * 1000),
         temperature: Math.round(temp),
-        temperatureUnit: "F",
+        temperatureUnit: 'F',
         windSpeed: `${Math.round(wind)} kt`,
         windDirection: this.bearingToCardinal(dir),
         shortForecast: this.weatherCodeToText(hourly.weather_code?.[i]),
@@ -232,8 +228,7 @@ export class OpenMeteoWeatherService {
     const windData: WindData[] = times.map((t, i) => ({
       time: parseOpenMeteoUtc(t),
       speed: hourly.wind_speed_10m?.[i] ?? 0,
-      gusts:
-        hourly.wind_gusts_10m?.[i] ?? (hourly.wind_speed_10m?.[i] ?? 0) * 1.3,
+      gusts: hourly.wind_gusts_10m?.[i] ?? (hourly.wind_speed_10m?.[i] ?? 0) * 1.3,
       direction: hourly.wind_direction_10m?.[i] ?? NaN,
       gustsEstimated: hourly.wind_gusts_10m?.[i] == null,
     }));
@@ -243,8 +238,7 @@ export class OpenMeteoWeatherService {
       return {
         time: parseOpenMeteoUtc(t),
         distance: visMeters / 1852, // m → nm
-        conditions:
-          visMeters < 1000 ? "fog" : visMeters < 5000 ? "haze" : "clear",
+        conditions: visMeters < 1000 ? 'fog' : visMeters < 5000 ? 'haze' : 'clear',
       };
     });
 
@@ -259,6 +253,9 @@ export class OpenMeteoWeatherService {
       if (!Number.isFinite(height)) continue;
       const period = marine.hourly.wave_period?.[i];
       const direction = marine.hourly.wave_direction?.[i];
+      const windWaveHeight = marine.hourly.wind_wave_height?.[i];
+      const swellHeight = marine.hourly.swell_wave_height?.[i];
+      const swellPeriod = marine.hourly.swell_wave_period?.[i];
       waveHeight.push({
         time: parseOpenMeteoUtc(marineTimes[i]),
         height: height as number,
@@ -266,26 +263,71 @@ export class OpenMeteoWeatherService {
         // fabricate a 0 s period / due-north wave train.
         period: Number.isFinite(period) ? (period as number) : NaN,
         direction: Number.isFinite(direction) ? (direction as number) : NaN,
+        ...(Number.isFinite(windWaveHeight) ? { windWaveHeight: windWaveHeight as number } : {}),
+        ...(Number.isFinite(swellHeight) ? { swellHeight: swellHeight as number } : {}),
+        ...(Number.isFinite(swellPeriod) ? { swellPeriod: swellPeriod as number } : {}),
+      } as WaveData);
+    }
+
+    // Synoptic pressure & convective risk warnings (rapid pressure fall > 4 hPa/3h or high CAPE)
+    const pressures: (number | null)[] = hourly?.pressure_msl ?? [];
+    const capes: (number | null)[] = hourly?.cape ?? [];
+    const synopticWarnings: any[] = [];
+    for (let i = 3; i < pressures.length; i++) {
+      const prev = pressures[i - 3];
+      const curr = pressures[i];
+      if (
+        Number.isFinite(prev) &&
+        Number.isFinite(curr) &&
+        (prev as number) - (curr as number) >= 4.0
+      ) {
+        synopticWarnings.push({
+          id: `pressure-drop-${times[i]}`,
+          type: 'gale',
+          severity: (prev as number) - (curr as number) >= 6.0 ? 'severe' : 'moderate',
+          headline: `Rapid barometric pressure drop (${((prev as number) - (curr as number)).toFixed(1)} hPa / 3h)`,
+          description: `Barometric pressure drops from ${(prev as number).toFixed(1)} to ${(curr as number).toFixed(1)} hPa in 3 hours — strong frontal passage or squall development likely.`,
+          onset: parseOpenMeteoUtc(times[i - 3]),
+          expires: parseOpenMeteoUtc(times[i]),
+          areas: ['Route corridor'],
+        });
+        break;
+      }
+    }
+    const maxCape = capes.reduce<number>(
+      (max, v) => (Number.isFinite(v) && (v as number) > max ? (v as number) : max),
+      0,
+    );
+    if (maxCape >= 1500) {
+      synopticWarnings.push({
+        id: `convective-cape-${times[0] ?? 'now'}`,
+        type: 'thunderstorm',
+        severity: maxCape >= 2500 ? 'severe' : 'moderate',
+        headline: `Elevated convective / squall instability (CAPE ${Math.round(maxCape)} J/kg)`,
+        description: `High convective potential (CAPE ${Math.round(maxCape)} J/kg) indicates elevated thunderstorm, lightning, and sudden gust risk.`,
+        onset: times[0] ? parseOpenMeteoUtc(times[0]) : new Date(),
+        expires: times[times.length - 1] ? parseOpenMeteoUtc(times[times.length - 1]) : new Date(),
+        areas: ['Route corridor'],
       });
     }
 
     const dataWarnings: string[] = [];
     if (!marine) {
       dataWarnings.push(
-        "Open-Meteo marine wave data unavailable at this location " +
-          "(possibly inland or polar). Wind and weather data still apply.",
+        'Open-Meteo marine wave data unavailable at this location ' +
+          '(possibly inland or polar). Wind and weather data still apply.',
       );
     } else if (marineTimes.length > 0 && waveHeight.length === 0) {
       dataWarnings.push(
-        "Open-Meteo returned no valid wave heights at this location — " +
-          "sea state unverified. Wind and weather data still apply.",
+        'Open-Meteo returned no valid wave heights at this location — ' +
+          'sea state unverified. Wind and weather data still apply.',
       );
     } else if (waveHeight.length < marineTimes.length) {
       const lastValid = waveHeight[waveHeight.length - 1].time;
       dataWarnings.push(
         `Wave forecast coverage ends ${lastValid.toISOString()} — ` +
           `${marineTimes.length - waveHeight.length} forecast hour(s) beyond the ` +
-          "wave-model horizon have no wave data (sea state unverified, not flat calm).",
+          'wave-model horizon have no wave data (sea state unverified, not flat calm).',
       );
     }
 
@@ -298,7 +340,7 @@ export class OpenMeteoWeatherService {
       // transparency field.
       fetchedAt: new Date(),
       periods,
-      warnings: [], // Open-Meteo does not publish marine warnings.
+      warnings: synopticWarnings,
       waveHeight,
       windData,
       visibility,
@@ -322,13 +364,13 @@ export class OpenMeteoWeatherService {
     forecastDays = 5,
     models: ReadonlyArray<string> = MULTI_MODEL_DEFAULT,
   ): Promise<MultiModelMarineForecast> {
-    const cacheKey = `openmeteo:multi:${latitude.toFixed(3)}:${longitude.toFixed(3)}:${forecastDays}:${models.join(",")}`;
+    const cacheKey = `openmeteo:multi:${latitude.toFixed(3)}:${longitude.toFixed(3)}:${forecastDays}:${models.join(',')}`;
     const cached = await this.cache.get<MultiModelMarineForecast>(cacheKey);
     if (cached) {
       return { ...cached, issuedAt: new Date(cached.issuedAt) };
     }
 
-    const modelsParam = models.join(",");
+    const modelsParam = models.join(',');
 
     // The MARINE endpoint does NOT accept atmospheric model IDs (gfs_seamless,
     // ecmwf_ifs025, …). Querying it with them returns all-null wave arrays with
@@ -340,22 +382,19 @@ export class OpenMeteoWeatherService {
       const wm = mapToWaveModel(m);
       if (wm) waveModelByModel.set(m, wm);
     }
-    const waveModelsParam = [...new Set(waveModelByModel.values())].join(",");
+    const waveModelsParam = [...new Set(waveModelByModel.values())].join(',');
 
     const [weather, marine] = await Promise.all([
       this.weatherBreaker.fire({
         latitude,
         longitude,
-        hourly: [
-          "wind_speed_10m",
-          "wind_direction_10m",
-          "wind_gusts_10m",
-          "temperature_2m",
-        ].join(","),
+        hourly: ['wind_speed_10m', 'wind_direction_10m', 'wind_gusts_10m', 'temperature_2m'].join(
+          ',',
+        ),
         models: modelsParam,
-        wind_speed_unit: "kn",
-        temperature_unit: "fahrenheit",
-        timezone: "UTC",
+        wind_speed_unit: 'kn',
+        temperature_unit: 'fahrenheit',
+        timezone: 'UTC',
         forecast_days: forecastDays,
       }),
       waveModelsParam.length === 0
@@ -364,30 +403,26 @@ export class OpenMeteoWeatherService {
             .fire({
               latitude,
               longitude,
-              hourly: ["wave_height"].join(","),
+              hourly: ['wave_height'].join(','),
               models: waveModelsParam,
-              timezone: "UTC",
+              timezone: 'UTC',
               forecast_days: forecastDays,
             })
             .catch((err) => {
               this.logger.warn(
                 { err, latitude, longitude },
-                "Open-Meteo multi-model marine fetch failed; returning weather-only",
+                'Open-Meteo multi-model marine fetch failed; returning weather-only',
               );
               return null;
             }),
     ]);
 
-    const hourly = (weather as { hourly?: Record<string, unknown> } | null)
-      ?.hourly;
-    const rawTimes: string[] = Array.isArray(hourly?.time)
-      ? (hourly.time as string[])
-      : [];
+    const hourly = (weather as { hourly?: Record<string, unknown> } | null)?.hourly;
+    const rawTimes: string[] = Array.isArray(hourly?.time) ? (hourly.time as string[]) : [];
     // Mark naive UTC strings with `Z` so downstream `new Date(iso)` is correct.
     const times: string[] = rawTimes.map(toUtcIso);
 
-    const marineHourly = (marine as { hourly?: Record<string, unknown> } | null)
-      ?.hourly;
+    const marineHourly = (marine as { hourly?: Record<string, unknown> } | null)?.hourly;
     const modelsWithWaves: string[] = [];
 
     const out: ModelTimeseries[] = [];
@@ -400,9 +435,7 @@ export class OpenMeteoWeatherService {
       // sometimes silently drops models for locations they don't cover well.
       if (winds.length === 0) continue;
       const waveModel = waveModelByModel.get(model);
-      const waves = waveModel
-        ? pickArray(marineHourly, `wave_height_${waveModel}`)
-        : [];
+      const waves = waveModel ? pickArray(marineHourly, `wave_height_${waveModel}`) : [];
       // Gate on the presence of at least one FINITE value — an array full of
       // NaN/null (the failure mode we are fixing) must NOT count as coverage.
       const hasWaves = waves.some((v) => Number.isFinite(v));
@@ -430,24 +463,24 @@ export class OpenMeteoWeatherService {
   }
 
   private bearingToCardinal(deg: number | null | undefined): string {
-    if (deg == null || Number.isNaN(deg)) return "VAR";
+    if (deg == null || Number.isNaN(deg)) return 'VAR';
     const dirs = [
-      "N",
-      "NNE",
-      "NE",
-      "ENE",
-      "E",
-      "ESE",
-      "SE",
-      "SSE",
-      "S",
-      "SSW",
-      "SW",
-      "WSW",
-      "W",
-      "WNW",
-      "NW",
-      "NNW",
+      'N',
+      'NNE',
+      'NE',
+      'ENE',
+      'E',
+      'ESE',
+      'SE',
+      'SSE',
+      'S',
+      'SSW',
+      'SW',
+      'WSW',
+      'W',
+      'WNW',
+      'NW',
+      'NNW',
     ];
     return dirs[Math.round((deg % 360) / 22.5) % 16];
   }
@@ -458,30 +491,25 @@ export class OpenMeteoWeatherService {
 
   private weatherCodeToText(code: number | null | undefined): string {
     // WMO weather codes (subset most common at sea).
-    if (code == null) return "Clear";
-    if (code === 0) return "Clear";
-    if (code <= 3) return "Partly cloudy";
-    if (code <= 48) return "Fog";
-    if (code <= 57) return "Drizzle";
-    if (code <= 67) return "Rain";
-    if (code <= 77) return "Snow";
-    if (code <= 82) return "Rain showers";
-    if (code <= 86) return "Snow showers";
-    if (code <= 99) return "Thunderstorm";
-    return "Unknown";
+    if (code == null) return 'Clear';
+    if (code === 0) return 'Clear';
+    if (code <= 3) return 'Partly cloudy';
+    if (code <= 48) return 'Fog';
+    if (code <= 57) return 'Drizzle';
+    if (code <= 67) return 'Rain';
+    if (code <= 77) return 'Snow';
+    if (code <= 82) return 'Rain showers';
+    if (code <= 86) return 'Snow showers';
+    if (code <= 99) return 'Thunderstorm';
+    return 'Unknown';
   }
 }
 
-function pickArray(
-  hourly: Record<string, unknown> | null | undefined,
-  field: string,
-): number[] {
+function pickArray(hourly: Record<string, unknown> | null | undefined, field: string): number[] {
   if (!hourly) return [];
   const raw = hourly[field];
   if (!Array.isArray(raw)) return [];
-  return raw.map((v) =>
-    v === null || v === undefined || v === "" ? NaN : Number(v),
-  );
+  return raw.map((v) => (v === null || v === undefined || v === '' ? NaN : Number(v)));
 }
 
 /**
@@ -505,10 +533,9 @@ function parseOpenMeteoUtc(t: string): Date {
  */
 function mapToWaveModel(model: string): string | null {
   const m = model.toLowerCase();
-  if (m.includes("gfs") || m.includes("ncep")) return "ncep_gfswave025";
-  if (m.includes("ecmwf")) return "ecmwf_wam025";
-  if (m.includes("icon") || m.includes("dwd")) return "gwam";
-  if (m.includes("meteofrance") || m.includes("arpege"))
-    return "meteofrance_wave";
+  if (m.includes('gfs') || m.includes('ncep')) return 'ncep_gfswave025';
+  if (m.includes('ecmwf')) return 'ecmwf_wam025';
+  if (m.includes('icon') || m.includes('dwd')) return 'gwam';
+  if (m.includes('meteofrance') || m.includes('arpege')) return 'meteofrance_wave';
   return null;
 }

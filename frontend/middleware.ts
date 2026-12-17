@@ -1,59 +1,47 @@
 /**
- * CSRF Protection Middleware
- *
- * Protects state-changing API routes using same-origin verification of the
- * Origin / Referer headers. A cross-site attacker cannot forge these headers
- * from a victim's browser, so a request whose Origin/Referer matches this
- * deployment's own origin (or a configured allowed origin) is trusted.
- *
- * This replaces the previous double-submit-cookie scheme: no frontend code
- * ever attached the x-csrf-token header, so every mutating request 403'd.
- * Same-origin verification needs no client-side token plumbing.
- *
- * This middleware runs on all API routes to protect against CSRF attacks.
+ * Unified Next.js Middleware:
+ *   1. Same-origin CSRF verification on mutating /api/* routes (exempting webhooks).
+ *   2. @supabase/ssr session cookie refresh + server-side route protection for
+ *      authenticated app routes (/planner, /dashboard, /passages, /vessels,
+ *      /fleet, /account, /settings, /onboarding, /admin).
  */
-
+import { createServerClient } from '@supabase/ssr';
 import { NextRequest, NextResponse } from 'next/server';
 
-// Methods that require CSRF protection (state-changing operations)
 const PROTECTED_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'];
 
-// Additional allowed origins for CSRF validation (beyond the request's own
-// origin, which is always trusted). Covers configured app URL + previews.
+const PROTECTED_APP_PREFIXES = [
+  '/planner',
+  '/dashboard',
+  '/passages',
+  '/vessels',
+  '/fleet',
+  '/account',
+  '/settings',
+  '/onboarding',
+  '/admin',
+];
+
 const getAllowedOrigins = (): string[] => {
   const origins: string[] = [];
-
-  // Production origin
   if (process.env.NEXT_PUBLIC_APP_URL) {
     origins.push(process.env.NEXT_PUBLIC_APP_URL);
   }
-
-  // Canonical production host
   origins.push('https://helmwise.co');
-
-  // Vercel preview deployments
+  origins.push('https://www.helmwise.co');
   if (process.env.VERCEL_URL) {
     origins.push(`https://${process.env.VERCEL_URL}`);
   }
-
-  // Development
   if (process.env.NODE_ENV === 'development') {
     origins.push('http://localhost:3000');
     origins.push('http://localhost:3001');
     origins.push('http://127.0.0.1:3000');
   }
-
   return origins;
 };
 
-/**
- * Extract the origin (scheme://host[:port]) from an Origin or Referer value.
- * Returns null when the value is absent or unparseable.
- */
 function toOrigin(value: string | null): string | null {
-  if (!value) {
-    return null;
-  }
+  if (!value) return null;
   try {
     return new URL(value).origin;
   } catch {
@@ -61,11 +49,6 @@ function toOrigin(value: string | null): string | null {
   }
 }
 
-/**
- * Validate that the request originates from the same origin as this
- * deployment (or a configured allowed origin). A forged cross-site request
- * cannot set a matching Origin/Referer header.
- */
 function validateOrigin(request: NextRequest): boolean {
   const requestOrigin = toOrigin(request.nextUrl.origin);
   const origin = toOrigin(request.headers.get('origin'));
@@ -77,77 +60,95 @@ function validateOrigin(request: NextRequest): boolean {
       .map((o) => toOrigin(o))
       .filter((o): o is string => o !== null),
   );
-  if (requestOrigin) {
-    allowed.add(requestOrigin);
-  }
+  if (requestOrigin) allowed.add(requestOrigin);
 
-  // In production, require a usable Origin/Referer for mutating requests.
   if (!source) {
     return process.env.NODE_ENV === 'development';
   }
-
   return allowed.has(source);
 }
 
-/**
- * Check if the request path is exempt from CSRF protection
- */
 function isExemptPath(pathname: string): boolean {
-  // Webhook endpoints are exempt (they use their own signature validation)
-  const exemptPaths = [
-    '/api/stripe/webhook',
-    '/api/webhooks/',
-  ];
-
+  const exemptPaths = ['/api/stripe/webhook', '/api/webhooks/'];
   return exemptPaths.some((exempt) => pathname.startsWith(exempt));
 }
 
+function isProtectedAppPath(pathname: string): boolean {
+  return PROTECTED_APP_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+  );
+}
+
 export async function middleware(request: NextRequest) {
-  const { pathname } = request.nextUrl;
+  const { pathname, search } = request.nextUrl;
 
-  // Only apply CSRF protection to API routes
-  if (!pathname.startsWith('/api/')) {
-    return NextResponse.next();
-  }
-
-  // Skip CSRF for exempt paths (webhooks, etc.)
-  if (isExemptPath(pathname)) {
-    return NextResponse.next();
-  }
-
-  // GET, HEAD, OPTIONS are safe methods - no CSRF check needed
-  if (!PROTECTED_METHODS.includes(request.method)) {
-    return NextResponse.next();
-  }
-
-  // For state-changing methods, verify the request is same-origin.
-  // A cross-site attacker cannot forge a matching Origin/Referer header,
-  // so this alone defends against CSRF with no client-side token plumbing.
-  if (!validateOrigin(request)) {
-    if (process.env.NODE_ENV !== 'production') {
-      // SECURITY: Origin/referer kept out of prod logs — never surface raw
-      // headers to shared log sinks; prod should rely on WAF/Sentry signals.
-      // eslint-disable-next-line no-console
-      console.warn('CSRF: Origin validation failed', {
-        origin: request.headers.get('origin'),
-        referer: request.headers.get('referer'),
-        path: pathname,
-      });
+  // 1. CSRF defense on mutating API routes
+  if (pathname.startsWith('/api/')) {
+    if (isExemptPath(pathname) || !PROTECTED_METHODS.includes(request.method)) {
+      return NextResponse.next();
     }
-
-    return NextResponse.json(
-      { error: 'CSRF validation failed: Invalid origin' },
-      { status: 403 }
-    );
+    if (!validateOrigin(request)) {
+      return NextResponse.json(
+        { error: 'CSRF validation failed: Invalid origin' },
+        { status: 403 },
+      );
+    }
+    return NextResponse.next();
   }
 
-  // CSRF validation passed
-  return NextResponse.next();
+  // 2. Supabase SSR cookie refresh & server-side route protection
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!supabaseUrl || supabaseUrl === 'NA' || !supabaseKey || supabaseKey === 'NA') {
+    return NextResponse.next();
+  }
+
+  let response = NextResponse.next({
+    request: { headers: request.headers },
+  });
+
+  const supabase = createServerClient(supabaseUrl, supabaseKey, {
+    cookies: {
+      getAll() {
+        return request.cookies.getAll();
+      },
+      setAll(cookiesToSet) {
+        cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value));
+        response = NextResponse.next({
+          request: { headers: request.headers },
+        });
+        cookiesToSet.forEach(({ name, value, options }) =>
+          response.cookies.set(name, value, options),
+        );
+      },
+    },
+  });
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user && isProtectedAppPath(pathname)) {
+    const loginUrl = request.nextUrl.clone();
+    loginUrl.pathname = '/login';
+    loginUrl.searchParams.set('redirect', `${pathname}${search}`);
+    return NextResponse.redirect(loginUrl);
+  }
+
+  return response;
 }
 
 export const config = {
   matcher: [
-    // Match all API routes except static files
     '/api/:path*',
+    '/planner/:path*',
+    '/dashboard/:path*',
+    '/passages/:path*',
+    '/vessels/:path*',
+    '/fleet/:path*',
+    '/account/:path*',
+    '/settings/:path*',
+    '/onboarding/:path*',
+    '/admin/:path*',
   ],
 };

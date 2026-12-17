@@ -1,47 +1,40 @@
-import { createClient as createSupabaseClient } from "@supabase/supabase-js";
-import { logger } from "./logger";
+import { createBrowserClient } from '@supabase/ssr';
+import { logger } from './logger';
 
-// Create a safe Supabase client that handles missing config
-function createClient() {
+type BrowserSupabaseClient = ReturnType<typeof createBrowserClient>;
+
+// Create a cookie-backed @supabase/ssr browser client so sessions stay
+// synchronized across Browser, Next.js Middleware, Server Components, and
+// /auth/callback PKCE exchanges (no localStorage/cookie split-brain).
+function createClient(): BrowserSupabaseClient | null {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
-  // Return null if Supabase is not configured
-  if (
-    !supabaseUrl ||
-    supabaseUrl === "NA" ||
-    !supabaseKey ||
-    supabaseKey === "NA"
-  ) {
+  if (!supabaseUrl || supabaseUrl === 'NA' || !supabaseKey || supabaseKey === 'NA') {
     return null;
   }
 
   try {
-    return createSupabaseClient(supabaseUrl, supabaseKey);
+    return createBrowserClient(supabaseUrl, supabaseKey);
   } catch (error) {
-    logger.error("Failed to create Supabase client", { error: String(error) });
+    logger.error('Failed to create Supabase SSR browser client', {
+      error: String(error),
+    });
     return null;
   }
 }
 
-// Singleton instance
-let supabaseInstance: ReturnType<typeof createSupabaseClient> | null = null;
+let supabaseInstance: BrowserSupabaseClient | null = null;
 
-export function getSupabase() {
+export function getSupabase(): BrowserSupabaseClient | null {
   if (supabaseInstance === null) {
-    supabaseInstance = createClient() as any;
+    supabaseInstance = createClient();
   }
   return supabaseInstance;
 }
 
-// Check if Supabase is configured
 export function isSupabaseConfigured(): boolean {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  return !!(
-    supabaseUrl &&
-    supabaseUrl !== "NA" &&
-    supabaseKey &&
-    supabaseKey !== "NA"
-  );
+  return !!(supabaseUrl && supabaseUrl !== 'NA' && supabaseKey && supabaseKey !== 'NA');
 }

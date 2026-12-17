@@ -1,24 +1,24 @@
-"use client";
+'use client';
 
-import { useState, useEffect } from "react";
-import { useRouter } from "next/navigation";
-import { useAuth } from "../contexts/AuthContext";
-import { WelcomeStep } from "../components/onboarding/steps/WelcomeStep";
-import { BoatSetupStep } from "../components/onboarding/steps/BoatSetupStep";
-import { PreferencesStep } from "../components/onboarding/steps/PreferencesStep";
-import { TutorialStep } from "../components/onboarding/steps/TutorialStep";
-import { CompletionStep } from "../components/onboarding/steps/CompletionStep";
-import { Progress } from "../components/ui/progress";
-import { Button } from "../components/ui/button";
-import { ChevronLeft, ChevronRight } from "lucide-react";
-import { toast } from "sonner";
-import { authedFetch } from "../lib/apiClient";
+import { useState, useEffect } from 'react';
+import { useRouter } from 'next/navigation';
+import { useAuth } from '../contexts/AuthContext';
+import { WelcomeStep } from '../components/onboarding/steps/WelcomeStep';
+import { BoatSetupStep } from '../components/onboarding/steps/BoatSetupStep';
+import { PreferencesStep } from '../components/onboarding/steps/PreferencesStep';
+import { TutorialStep } from '../components/onboarding/steps/TutorialStep';
+import { CompletionStep } from '../components/onboarding/steps/CompletionStep';
+import { Progress } from '../components/ui/progress';
+import { Button } from '../components/ui/button';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { toast } from 'sonner';
+import { authedFetch } from '../lib/apiClient';
 
 interface OnboardingData {
   boatName?: string;
-  boatType?: "sailboat" | "powerboat" | "catamaran";
+  boatType?: 'sailboat' | 'powerboat' | 'catamaran';
   boatLength?: number;
-  sailingExperience?: "beginner" | "intermediate" | "advanced" | "professional";
+  sailingExperience?: 'beginner' | 'intermediate' | 'advanced' | 'professional';
   homePort?: string;
   preferences: {
     avoidNightSailing: boolean;
@@ -34,7 +34,7 @@ interface OnboardingData {
 }
 
 export default function OnboardingClient() {
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const { push } = useRouter();
   const [currentStep, setCurrentStep] = useState(0);
   const [onboardingData, setOnboardingData] = useState<OnboardingData>({
@@ -52,18 +52,18 @@ export default function OnboardingClient() {
   });
 
   const steps = [
-    { id: "welcome", title: "Welcome" },
-    { id: "boat", title: "Your Boat" },
-    { id: "preferences", title: "Preferences" },
-    { id: "tutorial", title: "Quick Tour" },
-    { id: "completion", title: "All Set!" },
+    { id: 'welcome', title: 'Welcome' },
+    { id: 'boat', title: 'Your Boat' },
+    { id: 'preferences', title: 'Preferences' },
+    { id: 'tutorial', title: 'Quick Tour' },
+    { id: 'completion', title: 'All Set!' },
   ];
 
   useEffect(() => {
-    if (!user) {
-      push("/login");
+    if (!authLoading && !user) {
+      push('/login?redirect=/onboarding');
     }
-  }, [user, push]);
+  }, [authLoading, user, push]);
 
   const handleNext = () => {
     if (currentStep < steps.length - 1) {
@@ -82,10 +82,10 @@ export default function OnboardingClient() {
       // Save onboarding data to profile. Must round-trip successfully BEFORE
       // proceeding — the vessel data collected here is otherwise lost. Uses the
       // real PUT /api/profile route (not the nonexistent /api/user/profile).
-      const response = await authedFetch("/api/profile", {
-        method: "PUT",
+      const response = await authedFetch('/api/profile', {
+        method: 'PUT',
         headers: {
-          "Content-Type": "application/json",
+          'Content-Type': 'application/json',
         },
         body: JSON.stringify({
           sailing_experience: onboardingData.sailingExperience,
@@ -99,18 +99,37 @@ export default function OnboardingClient() {
       });
 
       if (!response.ok) {
-        throw new Error("Failed to save profile");
+        throw new Error('Failed to save profile');
+      }
+
+      // Persist the user's primary vessel to /api/vessels so the planner
+      // immediately knows their real LOA/type/home-port (fixes onboarding loop).
+      if (onboardingData.boatName?.trim()) {
+        try {
+          await authedFetch('/api/vessels', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: onboardingData.boatName.trim(),
+              vessel_type: onboardingData.boatType ?? 'sailboat',
+              length_ft: onboardingData.boatLength ?? 36,
+              home_port: onboardingData.homePort ?? undefined,
+            }),
+          });
+        } catch {
+          // Non-fatal if user is on Harbor free and vessel creation hits a soft limit
+        }
       }
 
       // Track onboarding completion (best-effort — never blocks completion).
       try {
-        await authedFetch("/api/analytics/track", {
-          method: "POST",
+        await authedFetch('/api/analytics/track', {
+          method: 'POST',
           headers: {
-            "Content-Type": "application/json",
+            'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            event: "onboarding_completed",
+            event: 'onboarding_completed',
             properties: {
               sailing_experience: onboardingData.sailingExperience,
               boat_type: onboardingData.boatType,
@@ -121,20 +140,20 @@ export default function OnboardingClient() {
         // analytics is non-critical
       }
 
-      toast.success("Welcome aboard! Your profile has been set up.");
-      push("/dashboard");
+      toast.success('Welcome aboard! Your vessel profile is ready.');
+      push('/planner');
     } catch (error) {
-      toast.error("Failed to complete onboarding. Please try again.");
+      toast.error('Failed to complete onboarding. Please try again.');
     }
   };
 
   const handleSkip = async () => {
     try {
       // Mark onboarding as skipped against the real profile route.
-      const response = await authedFetch("/api/profile", {
-        method: "PUT",
+      const response = await authedFetch('/api/profile', {
+        method: 'PUT',
         headers: {
-          "Content-Type": "application/json",
+          'Content-Type': 'application/json',
         },
         body: JSON.stringify({
           onboarding_completed: true,
@@ -142,12 +161,12 @@ export default function OnboardingClient() {
         }),
       });
       if (!response.ok) {
-        throw new Error("Failed to save profile");
+        throw new Error('Failed to save profile');
       }
-      push("/dashboard");
+      push('/dashboard');
     } catch (error) {
       toast.error("Couldn't save just now — you can finish setup later.");
-      push("/dashboard");
+      push('/dashboard');
     }
   };
 
@@ -169,8 +188,7 @@ export default function OnboardingClient() {
           <div className="mb-8">
             <div className="flex justify-between items-center mb-2">
               <h2 className="text-sm font-medium text-muted-foreground">
-                Step {currentStep + 1} of {steps.length}:{" "}
-                {steps[currentStep].title}
+                Step {currentStep + 1} of {steps.length}: {steps[currentStep].title}
               </h2>
               <Button
                 variant="ghost"
@@ -191,19 +209,15 @@ export default function OnboardingClient() {
                 userName={
                   (user as any)?.display_name ||
                   (user as any)?.user_metadata?.display_name ||
-                  user.email?.split("@")[0] ||
-                  "Sailor"
+                  user.email?.split('@')[0] ||
+                  'Sailor'
                 }
               />
             )}
 
-            {currentStep === 1 && (
-              <BoatSetupStep data={onboardingData} onUpdate={updateData} />
-            )}
+            {currentStep === 1 && <BoatSetupStep data={onboardingData} onUpdate={updateData} />}
 
-            {currentStep === 2 && (
-              <PreferencesStep data={onboardingData} onUpdate={updateData} />
-            )}
+            {currentStep === 2 && <PreferencesStep data={onboardingData} onUpdate={updateData} />}
 
             {currentStep === 3 && <TutorialStep />}
 
@@ -228,10 +242,7 @@ export default function OnboardingClient() {
                 <ChevronRight className="h-4 w-4" />
               </Button>
             ) : (
-              <Button
-                onClick={handleComplete}
-                className="flex items-center gap-2"
-              >
+              <Button onClick={handleComplete} className="flex items-center gap-2">
                 Start Planning
                 <ChevronRight className="h-4 w-4" />
               </Button>

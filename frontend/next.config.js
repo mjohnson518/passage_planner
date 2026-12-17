@@ -1,11 +1,11 @@
+const path = require('path');
 const withBundleAnalyzer =
-  process.env.ANALYZE === "true"
-    ? require("webpack-bundle-analyzer").BundleAnalyzerPlugin
-    : null;
+  process.env.ANALYZE === 'true' ? require('webpack-bundle-analyzer').BundleAnalyzerPlugin : null;
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  output: "standalone",
+  output: 'standalone',
+  outputFileTracingRoot: __dirname,
   reactStrictMode: true,
 
   typescript: {
@@ -19,65 +19,85 @@ const nextConfig = {
   experimental: {
     scrollRestoration: true,
     optimizePackageImports: [
-      "lucide-react",
-      "date-fns",
-      "recharts",
-      "@radix-ui/react-checkbox",
-      "@radix-ui/react-dialog",
-      "@radix-ui/react-dropdown-menu",
-      "@radix-ui/react-label",
-      "@radix-ui/react-popover",
-      "@radix-ui/react-progress",
-      "@radix-ui/react-radio-group",
-      "@radix-ui/react-scroll-area",
-      "@radix-ui/react-select",
-      "@radix-ui/react-slider",
-      "@radix-ui/react-switch",
-      "@radix-ui/react-tabs",
-      "@radix-ui/react-toast",
+      'lucide-react',
+      'date-fns',
+      'recharts',
+      '@radix-ui/react-checkbox',
+      '@radix-ui/react-dialog',
+      '@radix-ui/react-dropdown-menu',
+      '@radix-ui/react-label',
+      '@radix-ui/react-popover',
+      '@radix-ui/react-progress',
+      '@radix-ui/react-radio-group',
+      '@radix-ui/react-scroll-area',
+      '@radix-ui/react-select',
+      '@radix-ui/react-slider',
+      '@radix-ui/react-switch',
+      '@radix-ui/react-tabs',
+      '@radix-ui/react-toast',
     ],
   },
 
   images: {
     // Enable Next.js image optimization (was disabled, re-enabling for performance)
     remotePatterns: [
-      { protocol: "https", hostname: "**.supabase.co" },
-      { protocol: "https", hostname: "**.supabase.in" },
+      { protocol: 'https', hostname: '**.supabase.co' },
+      { protocol: 'https', hostname: '**.supabase.in' },
     ],
+  },
+
+  async headers() {
+    return [
+      {
+        source: '/(.*)',
+        headers: [
+          { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+          { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+          {
+            key: 'Permissions-Policy',
+            value: 'camera=(), microphone=(), geolocation=(self)',
+          },
+          {
+            key: 'Strict-Transport-Security',
+            value: 'max-age=63072000; includeSubDomains; preload',
+          },
+        ],
+      },
+    ];
   },
 
   async rewrites() {
     const orchestratorUrl =
-      process.env.NEXT_PUBLIC_ORCHESTRATOR_URL ||
       process.env.ORCHESTRATOR_URL ||
-      "http://localhost:8080";
+      process.env.NEXT_PUBLIC_ORCHESTRATOR_URL ||
+      'http://localhost:8080';
 
     const proxied = [
-      "subscription",
-      "founding-member",
-      "fleet",
-      "usage",
-      "user",
-      "users",
-      "admin",
-      "agents",
-      "push",
-      "passages",
-      // Premium/Pro + planner endpoints served only by the orchestrator.
-      // Without these prefixes the relative /api/* calls the pages make
-      // resolve to the Next origin and 404, silently locking paid features.
-      "profile",
-      "vessels",
-      "account",
-      "float-plan-contacts",
-      "anchorages",
-      "sat-comm",
-      "share",
-      "geocode",
-      "analytics",
-      "plan",
-      "passage-planning",
-      "auth",
+      'subscription',
+      'entitlements',
+      'ai',
+      'founding-member',
+      'fleet',
+      'usage',
+      'user',
+      'users',
+      'admin',
+      'agents',
+      'push',
+      'passages',
+      'profile',
+      'vessels',
+      'account',
+      'float-plan-contacts',
+      'anchorages',
+      'sat-comm',
+      'share',
+      'geocode',
+      'analytics',
+      'plan',
+      'passage-planning',
+      'auth',
     ];
 
     return proxied.map((prefix) => ({
@@ -89,7 +109,7 @@ const nextConfig = {
   async redirects() {
     return [
       // Footer/legacy link points at /documentation; the real page is /docs.
-      { source: "/documentation", destination: "/docs", permanent: true },
+      { source: '/documentation', destination: '/docs', permanent: true },
     ];
   },
 
@@ -105,8 +125,8 @@ const nextConfig = {
     if (withBundleAnalyzer && !isServer) {
       config.plugins.push(
         new withBundleAnalyzer({
-          analyzerMode: "static",
-          reportFilename: "../analyze/client.html",
+          analyzerMode: 'static',
+          reportFilename: '../analyze/client.html',
           openAnalyzer: false,
         }),
       );
@@ -120,13 +140,20 @@ const nextConfig = {
 // source maps, and injects the tunnel route. Disable source-map upload
 // noise locally by leaving SENTRY_AUTH_TOKEN unset — the plugin then
 // skips the upload step but still wires the runtime configs.
-const { withSentryConfig } = require("@sentry/nextjs");
+// Only wrap with Sentry webpack plugin in production builds (or when SENTRY_AUTH_TOKEN is set)
+// so local `next dev` boots in ~2s instead of crawling instrumentation & sourcemaps.
+const useSentry = process.env.NODE_ENV === 'production' || Boolean(process.env.SENTRY_AUTH_TOKEN);
 
-module.exports = withSentryConfig(nextConfig, {
-  silent: !process.env.CI,
-  org: process.env.SENTRY_ORG,
-  project: process.env.SENTRY_PROJECT,
-  authToken: process.env.SENTRY_AUTH_TOKEN,
-  widenClientFileUpload: true,
-  hideSourceMaps: true,
-});
+if (useSentry) {
+  const { withSentryConfig } = require('@sentry/nextjs');
+  module.exports = withSentryConfig(nextConfig, {
+    silent: !process.env.CI,
+    org: process.env.SENTRY_ORG,
+    project: process.env.SENTRY_PROJECT,
+    authToken: process.env.SENTRY_AUTH_TOKEN,
+    widenClientFileUpload: true,
+    hideSourceMaps: true,
+  });
+} else {
+  module.exports = nextConfig;
+}

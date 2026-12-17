@@ -11,8 +11,8 @@
  * loud-but-non-blocking lets the rest of the safety analysis (depth,
  * restricted areas, weather) ship while we audit-log the data gap.
  */
-import { Pool } from "pg";
-import { Logger } from "pino";
+import { Pool } from 'pg';
+import { Logger } from 'pino';
 
 let dbPool: Pool | null = null;
 
@@ -74,38 +74,63 @@ export class HazardQueryService {
 
     const pool = getPool();
     if (!pool) {
-      this.logger.warn(
-        "HazardQueryService: DATABASE_URL not configured — skipping piracy query",
-      );
+      this.logger.warn('HazardQueryService: DATABASE_URL not configured — skipping piracy query');
       return {
         hits: [],
         degraded: true,
-        degradedReason: "database_not_configured",
+        degradedReason: 'database_not_configured',
       };
     }
 
     const lineString = {
-      type: "LineString",
+      type: 'LineString',
       coordinates: waypoints.map((w) => [w.longitude, w.latitude]),
     };
     const bufferNm = opts.bufferNm ?? DEFAULT_BUFFER_NM;
-    const since =
-      opts.since ?? new Date(Date.now() - 1000 * 60 * 60 * 24 * 365 * 2);
+    const since = opts.since ?? new Date(Date.now() - 1000 * 60 * 60 * 24 * 365 * 2);
     const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
     // NOTE: pool.connect() is INSIDE the try. A connection failure (DB down,
     // bad role, pool exhausted) must degrade to "no hazards", never reject
     // unhandled — an unhandled rejection here triggers process.exit(1) in
     // index.ts and takes the whole orchestrator down mid-plan.
-    let client: import("pg").PoolClient | undefined;
+    let client: import('pg').PoolClient | undefined;
     try {
       client = await pool.connect();
       // Per-query timeout so a slow DB cannot stall the whole plan.
       // SET LOCAL only takes effect inside a transaction block — outside one
       // PostgreSQL ignores it with a warning, so the timeout was never applied.
       // Wrap the query in an explicit transaction so the cap is real.
-      await client.query("BEGIN");
+      await client.query('BEGIN');
       await client.query(`SET LOCAL statement_timeout = ${Number(timeoutMs)}`);
+
+      // Fail-closed freshness/existence check: an empty or stale (>7d) piracy_zones
+      // table must report degraded=true rather than falsely reporting "no piracy".
+      const feedMeta = await client.query(
+        `SELECT COUNT(*)::int AS total_rows, MAX(ingested_at) AS last_ingested_at
+           FROM public.piracy_zones`,
+      );
+      const totalRows = Number(feedMeta.rows[0]?.total_rows ?? 0);
+      const lastIngestedRaw = feedMeta.rows[0]?.last_ingested_at;
+      const lastIngestedAt = lastIngestedRaw ? new Date(lastIngestedRaw) : null;
+      const STALE_FEED_MS = 7 * 24 * 60 * 60 * 1000;
+
+      if (totalRows === 0) {
+        await client.query('COMMIT');
+        this.logger.warn(
+          'HazardQueryService: piracy_zones table is empty — returning degraded (feed_never_ingested)',
+        );
+        return {
+          hits: [],
+          degraded: true,
+          degradedReason: 'feed_never_ingested',
+        };
+      }
+
+      const feedStale =
+        !lastIngestedAt ||
+        !Number.isFinite(lastIngestedAt.getTime()) ||
+        Date.now() - lastIngestedAt.getTime() > STALE_FEED_MS;
 
       const { rows } = await client.query(
         `SELECT id, source, external_ref, occurred_at, lat, lon,
@@ -114,7 +139,7 @@ export class HazardQueryService {
         [JSON.stringify(lineString), bufferNm, since.toISOString()],
       );
 
-      await client.query("COMMIT");
+      await client.query('COMMIT');
 
       return {
         hits: rows.map((r: any) => ({
@@ -122,9 +147,7 @@ export class HazardQueryService {
           source: r.source,
           externalRef: r.external_ref,
           occurredAt:
-            r.occurred_at instanceof Date
-              ? r.occurred_at.toISOString()
-              : String(r.occurred_at),
+            r.occurred_at instanceof Date ? r.occurred_at.toISOString() : String(r.occurred_at),
           lat: Number(r.lat),
           lon: Number(r.lon),
           subregion: r.subregion,
@@ -133,27 +156,27 @@ export class HazardQueryService {
           description: r.description,
           distanceNm: Number(r.distance_nm),
         })),
-        degraded: false,
+        degraded: feedStale,
+        ...(feedStale ? { degradedReason: 'feed_stale_over_7d' } : {}),
       };
     } catch (error) {
       // Roll back so the timed-out/failed transaction doesn't leak into the
       // pooled connection's next use.
       if (client) {
         try {
-          await client.query("ROLLBACK");
+          await client.query('ROLLBACK');
         } catch {
           /* connection already broken — release() below discards it */
         }
       }
       this.logger.error(
         { error, waypointCount: waypoints.length },
-        "HazardQueryService: piracy query failed",
+        'HazardQueryService: piracy query failed',
       );
       return {
         hits: [],
         degraded: true,
-        degradedReason:
-          error instanceof Error ? error.message : "unknown_db_error",
+        degradedReason: error instanceof Error ? error.message : 'unknown_db_error',
       };
     } finally {
       if (client) client.release();

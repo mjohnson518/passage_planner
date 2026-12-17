@@ -1,59 +1,95 @@
-// frontend/lib/plans.ts
-// Frontend-accessible plan definitions (mirrors shared/src/plans.ts)
-// Stripe price IDs use NEXT_PUBLIC env vars for client-side access.
+// frontend/app/lib/plans.ts
+// Frontend-accessible plan definitions (strictly mirrors shared/src/plans.ts — Hybrid Model)
 
 export const PLANS = {
   free: {
-    name: 'Free',
+    name: 'Harbor',
     tier: 'free' as const,
+    tagline: 'Essential coastal planning with fail-closed safety',
     price: { monthly: 0, annual: null as null },
-    limits: { passagesPerMonth: 2, apiCallsPerDay: 0, forecastDays: 3, maxFleetMembers: 0 },
+    limits: {
+      passagesPerMonth: 2,
+      maxPassageNm: 150,
+      apiCallsPerDay: 0,
+      forecastDays: 3,
+      maxVessels: 1,
+      maxFleetMembers: 0,
+    },
     features: {
-      exportFormats: ['basic'],
+      exportFormats: ['gpx'],
       support: 'community',
+      fleetManagement: false,
+      customAgents: false,
+    },
+    topUpEligible: true,
+  },
+  premium: {
+    name: 'Offshore Cruiser',
+    tier: 'premium' as const,
+    tagline: 'Full 5-agent AI Watch Officer & weather routing for active sailors',
+    price: { monthly: 19, annual: 149 as number },
+    limits: {
+      passagesPerMonth: -1,
+      maxPassageNm: -1,
+      apiCallsPerDay: 0,
+      forecastDays: 16,
+      maxVessels: 3,
+      maxFleetMembers: 1,
+    },
+    features: {
+      exportFormats: ['gpx', 'rtz', 'pdf', 'kml'],
+      support: 'email',
       fleetManagement: false,
       customAgents: false,
     },
     topUpEligible: false,
   },
-  premium: {
-    name: 'Premium',
-    tier: 'premium' as const,
-    price: { monthly: 19, annual: 190 as number },
-    limits: { passagesPerMonth: -1, apiCallsPerDay: 100, forecastDays: 7, maxFleetMembers: 1 },
-    features: {
-      exportFormats: ['gpx', 'pdf', 'kml'],
-      support: 'email',
-      fleetManagement: false,
-      customAgents: false,
-    },
-    topUpEligible: true,
-  },
   pro: {
-    name: 'Pro',
+    name: 'Pro Skipper & Fleet',
     tier: 'pro' as const,
-    price: { monthly: 49, annual: 490 as number },
-    limits: { passagesPerMonth: -1, apiCallsPerDay: 1000, forecastDays: 10, maxFleetMembers: 5 },
+    tagline: 'Multi-vessel fleet command, crew compliance & sat-comm tracking',
+    price: { monthly: 79, annual: 790 as number, extraVesselMonthly: 19 },
+    limits: {
+      passagesPerMonth: -1,
+      maxPassageNm: -1,
+      apiCallsPerDay: 1000,
+      forecastDays: 16,
+      maxVessels: 3,
+      maxFleetMembers: 5,
+    },
     features: {
-      exportFormats: ['gpx', 'pdf', 'kml', 'api'],
+      exportFormats: ['gpx', 'rtz', 'pdf', 'kml', 'api'],
       support: 'priority',
       fleetManagement: true,
-      // Custom agent sandbox (F3) is deferred — keep false until it ships.
-      customAgents: false,
+      customAgents: true,
     },
-    topUpEligible: true,
+    topUpEligible: false,
   },
-} as const
+} as const;
 
-export const TOP_UP_PACKS = {
-  small: { passages: 5, price: 29 },
-  large: { passages: 10, price: 49 },
-} as const
+export const VOYAGE_CREDITS = {
+  small: {
+    id: 'small' as const,
+    name: 'Weekend Voyage Pack',
+    passages: 3,
+    price: 15,
+    validityMonths: 24,
+  },
+  large: {
+    id: 'large' as const,
+    name: 'Season Passage Pack',
+    passages: 10,
+    price: 39,
+    validityMonths: 24,
+  },
+} as const;
+
+export const TOP_UP_PACKS = VOYAGE_CREDITS;
 
 export const FOUNDING_MEMBER = {
   totalSpots: 200,
   discountPercent: 40,
   appliesToTier: 'premium' as const,
   billingPeriod: 'annual' as const,
-  discountedPrice: 114,
-} as const
+  discountedPrice: 89,
+} as const;

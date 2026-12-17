@@ -4,124 +4,185 @@
 
 @layer base {
   :root {
-    /* Maritime Cartography Theme - Light Mode */
-    --background: 40 33% 98%;
-    --foreground: 220 30% 12%;
-    --card: 40 30% 99%;
-    --card-foreground: 220 30% 12%;
-    --popover: 40 30% 99%;
-    --popover-foreground: 220 30% 12%;
+    /* Motion curves (Emil Kowalski design engineering) */
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
 
-    /* Deep Ocean Primary */
-    --primary: 205 85% 28%;
-    --primary-foreground: 40 30% 98%;
+    /* North Atlantic Chartroom Light — cool sea-salt canvas, Admiralty ink, single hydrographic accent */
+    color-scheme: light;
+    --background: 204 20% 97%;
+    --foreground: 210 46% 11%;
+    --card: 0 0% 100%;
+    --card-foreground: 210 46% 11%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 210 46% 11%;
 
-    /* Warm Sand Secondary */
-    --secondary: 35 40% 92%;
-    --secondary-foreground: 220 30% 12%;
+    /* Single Quiet Hydrographic Slate-Blue Accent (4.5:1+ contrast with white text) */
+    --primary: 196 76% 27%;
+    --primary-foreground: 204 20% 98%;
 
-    /* Compass Brass Accent */
-    --accent: 38 70% 50%;
-    --accent-foreground: 220 30% 12%;
+    /* Tinted Neutral Surface Step */
+    --secondary: 206 18% 92%;
+    --secondary-foreground: 210 46% 11%;
 
-    --muted: 40 20% 94%;
-    --muted-foreground: 220 15% 45%;
+    /* Restrained Caution Amber (only used for attention states) */
+    --accent: 32 76% 38%;
+    --accent-foreground: 0 0% 100%;
 
-    --destructive: 0 72% 51%;
+    --muted: 206 18% 93%;
+    --muted-foreground: 210 18% 40%;
+
+    --destructive: 4 74% 44%;
     --destructive-foreground: 0 0% 100%;
 
-    --border: 40 20% 88%;
-    --input: 40 20% 88%;
-    --ring: 205 85% 28%;
+    --border: 208 20% 86%;
+    --input: 208 20% 84%;
+    --ring: 196 76% 27%;
     --radius: 0.625rem;
 
-    /* Extended palette */
-    --ocean-deep: 205 85% 20%;
-    --ocean-mid: 205 75% 35%;
-    --ocean-light: 200 65% 55%;
-    --brass: 38 70% 50%;
-    --brass-dark: 35 65% 40%;
-    --parchment: 40 33% 96%;
-    --ink: 220 30% 15%;
-    --success: 158 64% 40%;
-    --warning: 38 92% 50%;
-    --chart-grid: 205 30% 85%;
+    /* Extended Maritime Palette */
+    --ocean-deep: 210 52% 16%;
+    --ocean-mid: 196 76% 27%;
+    --ocean-light: 196 42% 46%;
+    --brass: 32 76% 38%;
+    --brass-dark: 30 72% 30%;
+    --parchment: 204 20% 96%;
+    --ink: 210 46% 11%;
+    --success: 152 54% 30%;
+    --warning: 32 82% 40%;
+    --chart-grid: 208 18% 87%;
 
-    /* Night Watch Marketing Colors */
-    --seafoam: 164 100% 47%;
-    --night: 222 47% 8%;
-    --bg-deep: 222 50% 4%;
-    --amber-sail: 35 75% 67%;
+    /* Quiet Neutral Accents */
+    --seafoam: 196 76% 27%;
+    --night: 212 34% 9%;
+    --bg-deep: 212 38% 7%;
+    --amber-sail: 32 82% 40%;
 
-    /* Chart / Data Visualization */
-    --chart-1: 205 85% 28%;
-    --chart-2: 164 100% 38%;
-    --chart-3: 38 70% 50%;
-    --chart-4: 270 50% 45%;
-    --chart-5: 0 72% 51%;
+    /* Chart / Data Visualization — neutral series + single accent + attention amber */
+    --chart-1: 196 76% 27%;
+    --chart-2: 210 20% 48%;
+    --chart-3: 32 82% 42%;
+    --chart-4: 210 16% 68%;
+    --chart-5: 4 74% 44%;
 
     /* Safety Status Colors (GO / CAUTION / NO-GO) */
-    --status-go: 142 71% 35%;
-    --status-go-bg: 142 60% 96%;
-    --status-caution: 38 92% 42%;
-    --status-caution-bg: 38 80% 96%;
-    --status-nogo: 0 72% 45%;
-    --status-nogo-bg: 0 80% 97%;
+    --status-go: 152 54% 30%;
+    --status-go-bg: 152 32% 94%;
+    --status-caution: 32 82% 38%;
+    --status-caution-bg: 36 65% 94%;
+    --status-nogo: 4 74% 44%;
+    --status-nogo-bg: 4 65% 95%;
   }
 
   .dark {
-    /* Maritime Night Watch Theme */
-    --background: 220 35% 8%;
-    --foreground: 40 20% 92%;
-    --card: 220 32% 12%;
-    --card-foreground: 40 20% 92%;
-    --popover: 220 32% 12%;
-    --popover-foreground: 40 20% 92%;
+    /* Quiet Chartroom Dark — deep slate graphite, off-white primary ink, zero neon glows */
+    color-scheme: dark;
+    --background: 212 32% 8%;
+    --foreground: 206 20% 92%;
+    --card: 212 28% 11%;
+    --card-foreground: 206 20% 92%;
+    --popover: 212 28% 12%;
+    --popover-foreground: 206 20% 92%;
 
-    --primary: 200 70% 55%;
-    --primary-foreground: 220 35% 8%;
+    /* Off-white primary control on dark surfaces per craft restraint */
+    --primary: 206 20% 92%;
+    --primary-foreground: 212 32% 8%;
 
-    --secondary: 220 25% 18%;
-    --secondary-foreground: 40 20% 92%;
+    --secondary: 212 22% 16%;
+    --secondary-foreground: 206 20% 92%;
 
-    --accent: 38 75% 55%;
-    --accent-foreground: 220 35% 8%;
+    --accent: 196 58% 48%;
+    --accent-foreground: 212 32% 8%;
 
-    --muted: 220 25% 15%;
-    --muted-foreground: 220 15% 60%;
+    --muted: 212 22% 14%;
+    --muted-foreground: 210 14% 62%;
 
-    --destructive: 0 65% 55%;
+    --destructive: 4 72% 54%;
     --destructive-foreground: 0 0% 100%;
 
-    --border: 220 25% 20%;
-    --input: 220 25% 20%;
-    --ring: 200 70% 55%;
+    --border: 212 20% 19%;
+    --input: 212 20% 20%;
+    --ring: 196 58% 48%;
 
-    --ocean-deep: 205 70% 50%;
-    --ocean-mid: 200 65% 45%;
-    --ocean-light: 195 60% 60%;
-    --brass: 38 75% 55%;
-    --brass-dark: 35 70% 45%;
-    --parchment: 40 15% 15%;
-    --ink: 40 20% 92%;
-    --success: 158 55% 50%;
-    --warning: 38 85% 55%;
-    --chart-grid: 220 20% 25%;
+    --ocean-deep: 210 45% 24%;
+    --ocean-mid: 196 58% 44%;
+    --ocean-light: 196 52% 56%;
+    --brass: 34 74% 52%;
+    --brass-dark: 32 68% 42%;
+    --parchment: 212 28% 11%;
+    --ink: 206 20% 92%;
+    --success: 152 48% 44%;
+    --warning: 34 80% 54%;
+    --chart-grid: 212 22% 18%;
 
     /* Chart / Data Visualization */
-    --chart-1: 200 70% 55%;
-    --chart-2: 164 100% 47%;
-    --chart-3: 38 75% 55%;
-    --chart-4: 270 60% 65%;
-    --chart-5: 0 65% 55%;
+    --chart-1: 196 58% 52%;
+    --chart-2: 210 16% 58%;
+    --chart-3: 34 80% 54%;
+    --chart-4: 212 16% 36%;
+    --chart-5: 4 72% 54%;
 
     /* Safety Status Colors (GO / CAUTION / NO-GO) */
-    --status-go: 142 60% 45%;
-    --status-go-bg: 142 40% 12%;
-    --status-caution: 38 85% 55%;
-    --status-caution-bg: 38 50% 12%;
-    --status-nogo: 0 65% 55%;
-    --status-nogo-bg: 0 50% 12%;
+    --status-go: 152 48% 44%;
+    --status-go-bg: 152 34% 12%;
+    --status-caution: 34 80% 54%;
+    --status-caution-bg: 34 42% 13%;
+    --status-nogo: 4 72% 54%;
+    --status-nogo-bg: 4 45% 13%;
+  }
+
+  /* True Maritime Red-Light Night Watch Mode (620-660nm scotopic preservation)
+     Pure OLED black + deep red spectrum only — zero blue/cyan/green wavelengths
+     that destroy dark adaptation on deck during night watch. */
+  .night-watch {
+    color-scheme: dark;
+    --background: 0 0% 0%;
+    --foreground: 0 78% 58%;
+    --card: 0 40% 4%;
+    --card-foreground: 0 78% 58%;
+    --popover: 0 45% 5%;
+    --popover-foreground: 0 78% 58%;
+
+    --primary: 0 85% 46%;
+    --primary-foreground: 0 0% 4%;
+
+    --secondary: 0 50% 10%;
+    --secondary-foreground: 0 78% 58%;
+
+    --accent: 0 75% 38%;
+    --accent-foreground: 0 0% 4%;
+
+    --muted: 0 40% 8%;
+    --muted-foreground: 0 55% 42%;
+
+    --destructive: 0 92% 52%;
+    --destructive-foreground: 0 0% 0%;
+
+    --border: 0 60% 18%;
+    --input: 0 55% 16%;
+    --ring: 0 85% 46%;
+
+    --ocean-deep: 0 70% 30%;
+    --ocean-mid: 0 75% 38%;
+    --ocean-light: 0 80% 48%;
+    --brass: 0 70% 42%;
+    --brass-dark: 0 65% 32%;
+    --parchment: 0 40% 5%;
+    --ink: 0 78% 58%;
+    --success: 0 72% 48%;
+    --warning: 0 85% 52%;
+    --chart-grid: 0 55% 15%;
+
+    --status-go: 0 72% 48%;
+    --status-go-bg: 0 45% 8%;
+    --status-caution: 0 85% 52%;
+    --status-caution-bg: 0 50% 10%;
+    --status-nogo: 0 95% 56%;
+    --status-nogo-bg: 0 60% 12%;
+  }
+
+  .night-watch .leaflet-tile-pane {
+    filter: brightness(0.32) sepia(1) hue-rotate(-55deg) saturate(5.5) contrast(1.15);
   }
 }
 
@@ -138,21 +199,32 @@
 
   body {
     @apply bg-background text-foreground;
-    font-family: var(--font-body), 'Source Sans 3', system-ui, sans-serif;
-    font-feature-settings: "kern" 1, "liga" 1;
+    font-family: var(--font-body), 'Plus Jakarta Sans', system-ui, sans-serif;
+    font-feature-settings: "kern" 1, "liga" 1, "cv02" 1;
   }
 
-  /* Maritime Typography */
+  /* Measured Maritime Typography — hierarchy from scale and ink contrast, weights 400–500 */
   h1, h2, h3, h4, h5, h6 {
-    font-family: var(--font-heading), 'Playfair Display', Georgia, serif;
-    font-weight: 700;
+    font-family: var(--font-heading), 'Plus Jakarta Sans', system-ui, sans-serif;
+    font-weight: 500;
     letter-spacing: -0.02em;
-    line-height: 1.2;
+    line-height: 1.14;
+    text-wrap: balance;
   }
 
   h1 { @apply text-4xl md:text-5xl lg:text-6xl; }
   h2 { @apply text-3xl md:text-4xl; }
   h3 { @apply text-xl md:text-2xl; }
+
+  /* Respect user motion preferences across the interface */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
 
   /* Selection styling */
   ::selection {
@@ -237,69 +309,50 @@
   }
 
   .card-hover {
-    @apply card transition-all duration-300 ease-out cursor-pointer;
+    @apply card cursor-pointer;
+    transition: border-color 160ms var(--ease-out), background-color 160ms var(--ease-out);
   }
 
   .card-hover:hover {
-    transform: translateY(-4px);
-    box-shadow:
-      0 20px 40px -15px hsl(var(--primary) / 0.15),
-      0 8px 16px -8px hsl(var(--foreground) / 0.1);
-    border-color: hsl(var(--primary) / 0.3);
+    border-color: hsl(var(--foreground) / 0.22);
   }
 
-  /* Compass Rose Decorative Element */
-  .compass-rose {
-    position: relative;
-  }
-
-  .compass-rose::after {
-    content: '✧';
-    position: absolute;
-    font-size: 0.75em;
-    color: hsl(var(--brass));
-    opacity: 0.6;
-  }
-
-  /* Maritime Buttons */
+  /* Modern Instrument Buttons — solid surface, zero glows, tactile press */
   .btn-maritime {
-    @apply relative inline-flex items-center justify-center font-semibold transition-all duration-200;
-    font-family: var(--font-body), 'Source Sans 3', sans-serif;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
+    @apply relative inline-flex items-center justify-center font-medium;
+    font-family: var(--font-body), 'Plus Jakarta Sans', sans-serif;
     font-size: 0.875rem;
+    touch-action: manipulation;
+    transition: transform 150ms var(--ease-out), background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out);
   }
 
   .btn-primary {
-    @apply btn-maritime px-6 py-3 rounded-md;
-    background: linear-gradient(135deg, hsl(var(--primary)) 0%, hsl(var(--ocean-deep)) 100%);
+    @apply btn-maritime px-5 py-2.5 rounded-lg;
+    background: hsl(var(--primary));
     color: hsl(var(--primary-foreground));
-    box-shadow:
-      0 4px 14px 0 hsl(var(--primary) / 0.35),
-      inset 0 1px 0 0 hsl(var(--ocean-light) / 0.2);
   }
 
   .btn-primary:hover {
-    transform: translateY(-2px);
-    box-shadow:
-      0 6px 20px 0 hsl(var(--primary) / 0.45),
-      inset 0 1px 0 0 hsl(var(--ocean-light) / 0.3);
+    background: hsl(var(--primary) / 0.9);
   }
 
   .btn-primary:active {
-    transform: translateY(0);
+    transform: scale(0.97);
   }
 
   .btn-secondary {
-    @apply btn-maritime px-6 py-3 rounded-md border-2;
-    border-color: hsl(var(--primary) / 0.3);
-    background: hsl(var(--background));
-    color: hsl(var(--primary));
+    @apply btn-maritime px-5 py-2.5 rounded-lg border;
+    border-color: hsl(var(--border));
+    background: hsl(var(--card));
+    color: hsl(var(--foreground));
   }
 
   .btn-secondary:hover {
-    border-color: hsl(var(--primary));
-    background: hsl(var(--primary) / 0.05);
+    background: hsl(var(--secondary));
+  }
+
+  .btn-secondary:active {
+    transform: scale(0.97);
   }
 
   .btn-brass {
@@ -627,17 +680,17 @@
 
   /* Font utilities */
   .font-display {
-    font-family: var(--font-heading), 'Playfair Display', Georgia, serif;
+    font-family: var(--font-heading), 'Plus Jakarta Sans', system-ui, sans-serif;
   }
 
   .font-body {
-    font-family: var(--font-body), 'Source Sans 3', system-ui, sans-serif;
+    font-family: var(--font-body), 'Plus Jakarta Sans', system-ui, sans-serif;
   }
 
   .font-mono-data {
-    font-family: var(--font-mono), 'Roboto Mono', 'Courier New', monospace;
+    font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, monospace;
     font-variant-numeric: tabular-nums;
-    letter-spacing: 0.02em;
+    letter-spacing: 0.01em;
   }
 
   .overline-night {

@@ -11,12 +11,15 @@
  * 6. Port information
  */
 
-import { getSupabase } from "../../app/lib/supabase-client";
+import { getSupabase } from '../../app/lib/supabase-client';
 
+// In the browser, route through same-origin Next.js /api rewrites so httpOnly
+// cookies, CSRF checks, and PWA Service Worker offline caching work cleanly.
 const API_URL =
-  process.env.NEXT_PUBLIC_API_URL ||
-  "https://passage-plannerorchestrator-production.up.railway.app";
-const TIMEOUT = 30000; // 30 second timeout
+  typeof window !== 'undefined'
+    ? ''
+    : process.env.ORCHESTRATOR_URL || process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080';
+const TIMEOUT = 65000; // 65s timeout accommodates full 5-agent OpenRouter briefing + safety checks
 
 /**
  * Get auth token from Supabase session (if available)
@@ -50,7 +53,7 @@ export interface PassagePlanningRequest {
   vessel?: {
     cruiseSpeed?: number;
     draft?: number;
-    crewExperience?: "novice" | "intermediate" | "advanced" | "professional";
+    crewExperience?: 'novice' | 'intermediate' | 'advanced' | 'professional';
     crewSize?: number;
   };
   /** Premium-only (R1) — request the multi-model GFS/ECMWF/ICON comparison.
@@ -75,16 +78,16 @@ export interface PassagePlanningRequest {
    *  the navigation grid + canal gateways; 'direct' is the legacy
    *  great-circle behavior. The planner always sends 'auto-avoid'
    *  explicitly. */
-  routing?: "auto-avoid" | "direct";
+  routing?: 'auto-avoid' | 'direct';
 }
 
 /** Classification of each waypoint on the returned route. */
 export type RouteWaypointKind =
-  | "departure"
-  | "user-waypoint"
-  | "computed-waypoint"
-  | "gateway"
-  | "destination";
+  | 'departure'
+  | 'user-waypoint'
+  | 'computed-waypoint'
+  | 'gateway'
+  | 'destination';
 
 /**
  * One waypoint of the computed route as returned by
@@ -117,8 +120,8 @@ export interface RouteWaypoint {
  * Values live in lib/plan-status.ts (mirror of the shared PLAN_STATUS enum,
  * drift-guarded by the shared-constants parity test).
  */
-export type { PlanStatus } from "../plan-status";
-import type { PlanStatus } from "../plan-status";
+export type { PlanStatus } from '../plan-status';
+import type { PlanStatus } from '../plan-status';
 
 /** One detected land crossing along the computed route. */
 export interface RouteLandCrossing {
@@ -181,15 +184,15 @@ export interface RouteWeatherSample {
    * beyond-horizon — ETA is past ALL provider data (no forecast; UNKNOWN).
    * unavailable — the fetch failed for this point (fail-honest).
    */
-  status: "forecast" | "beyond-horizon" | "unavailable";
+  status: 'forecast' | 'beyond-horizon' | 'unavailable';
   windKt?: number;
   gustKt?: number;
   /** Wave height in metres. null when beyond the wave horizon — NEVER 0. */
   waveM?: number | null;
   /** Waves have a shorter horizon (~10d) than wind (~16d): a sample can be
    *  wind-covered but wave-blind. */
-  waveStatus?: "forecast" | "beyond-wave-horizon";
-  source?: "noaa" | "openmeteo";
+  waveStatus?: 'forecast' | 'beyond-wave-horizon';
+  source?: 'noaa' | 'openmeteo';
   /** When the provider data backing this sample was fetched (ISO-8601). */
   fetchedAt?: string;
   /** Last forecast hour available at this point (ISO-8601). */
@@ -212,7 +215,7 @@ export interface RouteWeather {
     maxWindKt?: number;
     maxGustKt?: number;
     maxWaveM?: number;
-    basis: "covered-samples-only";
+    basis: 'covered-samples-only';
   };
 }
 
@@ -253,7 +256,7 @@ export interface PassagePlanningResponse {
      *  rather than the engine's default cruising polar. */
     usedPolar?: {
       name: string;
-      source: "upload" | "starter" | "edited";
+      source: 'upload' | 'starter' | 'edited';
     };
   } | null;
   route: {
@@ -312,7 +315,7 @@ export interface PassagePlanningResponse {
       title: string;
       description: string;
       location: any;
-      severity: "critical" | "warning" | "info";
+      severity: 'critical' | 'warning' | 'info';
       effectiveDate: string;
       expiryDate?: string;
       source: string;
@@ -326,7 +329,7 @@ export interface PassagePlanningResponse {
       distance?: number;
       predictions: Array<{
         time: string;
-        type: "high" | "low";
+        type: 'high' | 'low';
         height: number;
         unit: string;
       }>;
@@ -341,7 +344,7 @@ export interface PassagePlanningResponse {
       distance?: number;
       predictions: Array<{
         time: string;
-        type: "high" | "low";
+        type: 'high' | 'low';
         height: number;
         unit: string;
       }>;
@@ -358,9 +361,9 @@ export interface PassagePlanningResponse {
     };
   };
   safety: {
-    safetyScore: "Excellent" | "Good" | "Fair" | "Poor";
-    goNoGo: "GO" | "CAUTION" | "NO-GO";
-    overallRisk: "low" | "moderate" | "high" | "critical";
+    safetyScore: 'Excellent' | 'Good' | 'Fair' | 'Poor';
+    goNoGo: 'GO' | 'CAUTION' | 'NO-GO';
+    overallRisk: 'low' | 'moderate' | 'high' | 'critical';
     riskFactors: string[];
     safetyWarnings: string[];
     recommendations: string[];
@@ -435,9 +438,9 @@ export interface PassagePlanningResponse {
   summary: {
     totalDistance: string;
     estimatedTime: string;
-    safetyDecision: "GO" | "CAUTION" | "NO-GO";
-    safetyScore: "Excellent" | "Good" | "Fair" | "Poor";
-    overallRisk: "low" | "moderate" | "high" | "critical";
+    safetyDecision: 'GO' | 'CAUTION' | 'NO-GO';
+    safetyScore: 'Excellent' | 'Good' | 'Fair' | 'Poor';
+    overallRisk: 'low' | 'moderate' | 'high' | 'critical';
     suitableForPassage: boolean;
     warnings: string[];
     recommendations: string[];
@@ -448,12 +451,12 @@ export interface PassagePlanningResponse {
    *  authenticated requests; falls back to undefined only if scoring threw. */
   riskScore?: {
     score: number;
-    status: "GO" | "CAUTION" | "NO-GO";
+    status: 'GO' | 'CAUTION' | 'NO-GO';
     breakdown: Array<{
-      category: "weather" | "depth" | "hazards" | "reserves" | "crew";
+      category: 'weather' | 'depth' | 'hazards' | 'reserves' | 'crew';
       weight: number;
       score: number;
-      status: "good" | "marginal" | "poor" | "unknown";
+      status: 'good' | 'marginal' | 'poor' | 'unknown';
       contributors: string[];
     }>;
     hardFails: string[];
@@ -481,15 +484,11 @@ export interface PassagePlanningResponse {
 }
 
 export interface ModelVariableAgreement {
-  variable:
-    | "wind_speed_kt"
-    | "wind_gust_kt"
-    | "wave_height_m"
-    | "temperature_f";
+  variable: 'wind_speed_kt' | 'wind_gust_kt' | 'wave_height_m' | 'temperature_f';
   consensus: number;
   worstCase: number;
   spread: number;
-  status: "agree" | "mild" | "divergent";
+  status: 'agree' | 'mild' | 'divergent';
   perModel: Record<string, number>;
 }
 
@@ -507,14 +506,14 @@ export async function planPassage(
   try {
     const token = await getAuthToken();
     const headers: Record<string, string> = {
-      "Content-Type": "application/json",
+      'Content-Type': 'application/json',
     };
     if (token) {
-      headers["Authorization"] = `Bearer ${token}`;
+      headers['Authorization'] = `Bearer ${token}`;
     }
 
     const response = await fetch(`${API_URL}/api/passage-planning/analyze`, {
-      method: "POST",
+      method: 'POST',
       headers,
       body: JSON.stringify(request),
       signal: controller.signal,
@@ -523,26 +522,24 @@ export async function planPassage(
     clearTimeout(timeoutId);
 
     if (!response.ok) {
-      const error = await response
-        .json()
-        .catch(() => ({ error: "Request failed" }));
+      const error = await response.json().catch(() => ({ error: 'Request failed' }));
       throw new Error(error.error || `API returned ${response.status}`);
     }
 
     const data = await response.json();
 
     if (!data.success) {
-      throw new Error(data.error || "Passage planning failed");
+      throw new Error(data.error || 'Passage planning failed');
     }
 
     return data;
   } catch (error: any) {
     clearTimeout(timeoutId);
 
-    if (error.name === "AbortError") {
-      throw new Error("Request timeout - please try again");
+    if (error.name === 'AbortError') {
+      throw new Error('Request timeout - please try again');
     }
-    throw new Error(error.message || "Failed to plan passage");
+    throw new Error(error.message || 'Failed to plan passage');
   }
 }
 
@@ -552,7 +549,7 @@ export async function planPassage(
 
 export interface CandidateResultOk {
   departureTime: string;
-  status: "ok";
+  status: 'ok';
   /** RAW internal orchestrator plan — NOT the /analyze response shape, and
    *  deliberately typed `unknown` so nothing renders fields from it. It only
    *  overlaps the analyze shape incidentally. Sole sanctioned exception: the
@@ -569,7 +566,7 @@ export interface CandidateResultOk {
 
 export interface CandidateResultError {
   departureTime: string;
-  status: "error";
+  status: 'error';
   error: string;
 }
 
@@ -595,13 +592,13 @@ export async function comparePassages(
   try {
     const token = await getAuthToken();
     const headers: Record<string, string> = {
-      "Content-Type": "application/json",
+      'Content-Type': 'application/json',
     };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
+    if (token) headers['Authorization'] = `Bearer ${token}`;
 
     const response = await fetch(`${API_URL}/api/plan/compare`, {
-      method: "POST",
-      credentials: "include",
+      method: 'POST',
+      credentials: 'include',
       headers,
       body: JSON.stringify({ ...request, candidateDepartures }),
       signal: controller.signal,
@@ -615,7 +612,7 @@ export async function comparePassages(
           success: false,
           candidates: [],
           bestIndex: null,
-          summary: [body.error ?? "Premium subscription required."],
+          summary: [body.error ?? 'Premium subscription required.'],
           upgradeRequired: true,
         };
       }
@@ -624,9 +621,9 @@ export async function comparePassages(
     return (await response.json()) as CompareResponse;
   } catch (error: any) {
     clearTimeout(timeoutId);
-    if (error.name === "AbortError") {
-      throw new Error("Comparison timed out — try fewer candidates.");
+    if (error.name === 'AbortError') {
+      throw new Error('Comparison timed out — try fewer candidates.');
     }
-    throw new Error(error.message || "Failed to compare departure times");
+    throw new Error(error.message || 'Failed to compare departure times');
   }
 }

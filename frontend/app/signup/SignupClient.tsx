@@ -1,42 +1,35 @@
-"use client";
+'use client';
 
-import { useState } from "react";
-import Link from "next/link";
-import { useRouter } from "next/navigation";
-import {
-  Anchor,
-  Mail,
-  Lock,
-  User,
-  Eye,
-  EyeOff,
-  AlertTriangle,
-} from "lucide-react";
-import { Button } from "../components/ui/button";
-import { Input } from "../components/ui/input";
-import { Label } from "../components/ui/label";
-import { Checkbox } from "../components/ui/checkbox";
-import { useAuth } from "../contexts/AuthContext";
-import { analytics } from "../lib/analytics";
-import { isSupabaseConfigured } from "../lib/supabase-client";
-import { logger } from "../lib/logger";
-import { AuthBrandColumn } from "../components/auth/AuthBrandColumn";
-import { PasswordStrengthIndicator } from "./_components/PasswordStrengthIndicator";
-import { SignupMobileBenefits } from "./_components/SignupMobileBenefits";
+import { useState } from 'react';
+import { toast } from 'sonner';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { Anchor, Mail, Lock, User, Eye, EyeOff, AlertTriangle } from 'lucide-react';
+import { Button } from '../components/ui/button';
+import { Input } from '../components/ui/input';
+import { Label } from '../components/ui/label';
+import { Checkbox } from '../components/ui/checkbox';
+import { useAuth } from '../contexts/AuthContext';
+import { analytics } from '../lib/analytics';
+import { isSupabaseConfigured } from '../lib/supabase-client';
+import { logger } from '../lib/logger';
+import { AuthBrandColumn } from '../components/auth/AuthBrandColumn';
+import { PasswordStrengthIndicator } from './_components/PasswordStrengthIndicator';
+import { SignupMobileBenefits } from './_components/SignupMobileBenefits';
 
 const passwordRequirements = [
-  { regex: /.{8,}/, text: "At least 8 characters" },
-  { regex: /[A-Z]/, text: "One uppercase letter" },
-  { regex: /[a-z]/, text: "One lowercase letter" },
-  { regex: /[0-9]/, text: "One number" },
+  { regex: /.{8,}/, text: 'At least 8 characters' },
+  { regex: /[A-Z]/, text: 'One uppercase letter' },
+  { regex: /[a-z]/, text: 'One lowercase letter' },
+  { regex: /[0-9]/, text: 'One number' },
 ];
 
 export default function SignupClient() {
   const [formData, setFormData] = useState({
-    name: "",
-    email: "",
-    password: "",
-    confirmPassword: "",
+    name: '',
+    email: '',
+    password: '',
+    confirmPassword: '',
   });
   const [showPassword, setShowPassword] = useState(false);
   const [agreedToTerms, setAgreedToTerms] = useState(false);
@@ -60,31 +53,40 @@ export default function SignupClient() {
     e.preventDefault();
 
     if (formData.password !== formData.confirmPassword) {
-      alert("Passwords do not match");
+      toast.error('Passwords do not match');
       return;
     }
 
     if (!agreedToTerms) {
-      alert("Please agree to the terms and conditions");
+      toast.error('Please agree to the terms and conditions');
       return;
     }
 
     setLoading(true);
 
     try {
-      await signUp(formData.email, formData.password);
+      const result = await signUp(formData.email, formData.password, formData.name);
 
-      // Track successful signup
-      analytics.track("user_signed_up", {
-        method: "email",
+      analytics.track('user_signed_up', {
+        method: 'email',
         has_name: !!formData.name,
       });
 
-      // Redirect handled by AuthContext
+      if (result.needsEmailVerification) {
+        toast.success('Account created! Check your inbox to verify your email.', {
+          description: `Verification link sent to ${formData.email}`,
+        });
+      } else {
+        toast.success('Welcome aboard!');
+        router.push('/onboarding');
+      }
     } catch (error: any) {
-      logger.error("signup failed", {
+      logger.error('signup failed', {
         code: error?.code,
         status: error?.status,
+      });
+      toast.error('Signup failed', {
+        description: error?.message || 'Please check your details and try again.',
       });
     } finally {
       setLoading(false);
@@ -94,12 +96,12 @@ export default function SignupClient() {
   return (
     <div className="min-h-screen flex">
       <AuthBrandColumn
-        headline={{ line1: "Start Planning", line2: "Smarter Passages" }}
+        headline={{ line1: 'Start Planning', line2: 'Smarter Passages' }}
         description="Join sailors using AI-powered planning with real-time weather, tidal predictions, and comprehensive safety analysis."
         features={[
-          "2 free passages every month",
-          "14-day Premium trial included",
-          "No credit card required",
+          '2 free passages every month',
+          '14-day Premium trial included',
+          'No credit card required',
         ]}
       />
 
@@ -107,10 +109,7 @@ export default function SignupClient() {
         <div className="w-full max-w-md">
           {/* Mobile Logo */}
           <div className="lg:hidden text-center mb-8">
-            <Link
-              href="/"
-              className="inline-flex items-center justify-center gap-2"
-            >
+            <Link href="/" className="inline-flex items-center justify-center gap-2">
               <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-primary to-ocean-deep flex items-center justify-center">
                 <Anchor className="h-5 w-5 text-primary-foreground" />
               </div>
@@ -119,12 +118,8 @@ export default function SignupClient() {
           </div>
 
           <div className="text-center mb-8">
-            <h1 className="font-display text-3xl font-bold mb-2">
-              Create your account
-            </h1>
-            <p className="text-muted-foreground">
-              Start planning your passages with AI assistance
-            </p>
+            <h1 className="font-display text-3xl font-bold mb-2">Create your account</h1>
+            <p className="text-muted-foreground">Start planning your passages with AI assistance</p>
           </div>
 
           {/* Signup Form */}
@@ -133,9 +128,7 @@ export default function SignupClient() {
               <div className="mb-4 p-3 bg-warning/10 border border-warning/30 rounded-md flex items-start gap-2">
                 <AlertTriangle className="h-5 w-5 text-warning flex-shrink-0 mt-0.5" />
                 <div>
-                  <p className="text-warning text-sm font-medium">
-                    Authentication not configured
-                  </p>
+                  <p className="text-warning text-sm font-medium">Authentication not configured</p>
                   <p className="text-warning/80 text-xs mt-1">
                     Supabase environment variables are not set. Please configure
                     NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY.
@@ -189,7 +182,7 @@ export default function SignupClient() {
                     id="password"
                     data-testid="signup-password"
                     name="password"
-                    type={showPassword ? "text" : "password"}
+                    type={showPassword ? 'text' : 'password'}
                     placeholder="••••••••"
                     value={formData.password}
                     onChange={updateFormField}
@@ -201,11 +194,7 @@ export default function SignupClient() {
                     onClick={() => setShowPassword(!showPassword)}
                     className="absolute right-3 top-1/2 transform -translate-y-1/2 text-muted-foreground hover:text-foreground"
                   >
-                    {showPassword ? (
-                      <EyeOff className="h-5 w-5" />
-                    ) : (
-                      <Eye className="h-5 w-5" />
-                    )}
+                    {showPassword ? <EyeOff className="h-5 w-5" /> : <Eye className="h-5 w-5" />}
                   </button>
                 </div>
 
@@ -227,7 +216,7 @@ export default function SignupClient() {
                     id="confirmPassword"
                     data-testid="signup-confirm-password"
                     name="confirmPassword"
-                    type={showPassword ? "text" : "password"}
+                    type={showPassword ? 'text' : 'password'}
                     placeholder="••••••••"
                     value={formData.confirmPassword}
                     onChange={updateFormField}
@@ -242,23 +231,15 @@ export default function SignupClient() {
                   id="terms"
                   data-testid="signup-terms"
                   checked={agreedToTerms}
-                  onCheckedChange={(checked) =>
-                    setAgreedToTerms(checked as boolean)
-                  }
+                  onCheckedChange={(checked) => setAgreedToTerms(checked as boolean)}
                 />
-                <label
-                  htmlFor="terms"
-                  className="text-sm text-muted-foreground cursor-pointer"
-                >
-                  I agree to the{" "}
+                <label htmlFor="terms" className="text-sm text-muted-foreground cursor-pointer">
+                  I agree to the{' '}
                   <Link href="/terms" className="text-primary hover:underline">
                     Terms of Service
-                  </Link>{" "}
-                  and{" "}
-                  <Link
-                    href="/privacy"
-                    className="text-primary hover:underline"
-                  >
+                  </Link>{' '}
+                  and{' '}
+                  <Link href="/privacy" className="text-primary hover:underline">
                     Privacy Policy
                   </Link>
                 </label>
@@ -277,13 +258,13 @@ export default function SignupClient() {
                     Creating account…
                   </span>
                 ) : (
-                  "Create Account"
+                  'Create Account'
                 )}
               </Button>
             </form>
 
             <p className="mt-6 text-center text-sm text-muted-foreground">
-              Already have an account?{" "}
+              Already have an account?{' '}
               <Link
                 href="/login"
                 data-testid="signup-login-link"

@@ -1,0 +1,17 @@
+{
+  "name": "@passage-planner/cloudflare-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "build": "cf build",
+    "deploy": "cf deploy",
+    "deploy:dry": "cf deploy --dry-run"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "beta",
+    "@cloudflare/workers-types": "^4.20250401.0",
+    "vite": "^6.3.5"
+  }
+}

@@ -96,7 +96,7 @@ export class AreaChecker {
           north: 42.75,
           south: 42.08,
           east: -70.02,
-          west: -70.60,
+          west: -70.6,
         },
         description: 'Protected marine sanctuary. Special regulations apply.',
         restrictions: [
@@ -143,7 +143,7 @@ export class AreaChecker {
         type: 'shipping_lane',
         bounds: {
           north: 40.55,
-          south: 40.40,
+          south: 40.4,
           east: -73.75,
           west: -74.05,
         },
@@ -205,12 +205,12 @@ export class AreaChecker {
       // === US Southeast / Gulf ===
       {
         id: 'SANCTUARY-002',
-        name: 'Gray\'s Reef National Marine Sanctuary',
+        name: "Gray's Reef National Marine Sanctuary",
         type: 'marine_sanctuary',
         bounds: {
           north: 31.45,
           south: 31.35,
-          east: -80.80,
+          east: -80.8,
           west: -80.95,
         },
         description: 'Protected live-bottom reef ecosystem off Georgia coast.',
@@ -255,9 +255,9 @@ export class AreaChecker {
         type: 'shipping_lane',
         bounds: {
           north: 37.85,
-          south: 37.70,
+          south: 37.7,
           east: -122.45,
-          west: -122.70,
+          west: -122.7,
         },
         description: 'San Francisco Bay entrance and Golden Gate approach.',
         restrictions: [
@@ -326,7 +326,7 @@ export class AreaChecker {
           east: -75.8,
           west: -76.4,
         },
-        description: 'World\'s largest naval base. Military operations may restrict navigation.',
+        description: "World's largest naval base. Military operations may restrict navigation.",
         restrictions: [
           'Security zone - maintain 500 yard standoff from naval vessels',
           'Monitor VHF Channel 16',
@@ -411,10 +411,18 @@ export class AreaChecker {
    * Refresh restricted areas from database
    * Merges database areas with default fallback areas
    */
-  async refreshFromDatabase(): Promise<void> {
+  async refreshFromDatabase(): Promise<{
+    degraded: boolean;
+    reason?: string;
+    lastRefreshAt: Date | null;
+  }> {
     const pool = getPool();
     if (!pool) {
-      return; // No database configured, use defaults only
+      return {
+        degraded: true,
+        reason: 'database_not_configured',
+        lastRefreshAt: this.lastDatabaseRefresh,
+      };
     }
 
     try {
@@ -425,7 +433,7 @@ export class AreaChecker {
           polygon, schedule_start, schedule_end, schedule_recurring,
           authority, penalty, source, last_verified, created_at, updated_at
         FROM restricted_areas
-        WHERE active = true`
+        WHERE active = true`,
       );
 
       // SAFETY: map each row defensively. One malformed row (e.g. bad polygon
@@ -438,76 +446,141 @@ export class AreaChecker {
             id: row.id,
             name: row.name,
             type: row.type,
-            bounds: row.bounds_north != null ? {
-              north: row.bounds_north,
-              south: row.bounds_south,
-              east: row.bounds_east,
-              west: row.bounds_west,
-            } : undefined,
+            bounds:
+              row.bounds_north != null
+                ? {
+                    north: row.bounds_north,
+                    south: row.bounds_south,
+                    east: row.bounds_east,
+                    west: row.bounds_west,
+                  }
+                : undefined,
             // node-postgres returns JSONB already parsed (object); older/text
             // columns may arrive as a string. Handle both, never JSON.parse an
             // already-parsed object (which throws on "[object Object]").
             polygon:
               typeof row.polygon === 'string'
                 ? JSON.parse(row.polygon)
-                : row.polygon ?? undefined,
+                : (row.polygon ?? undefined),
             description: row.description,
             restrictions: row.restrictions || [],
             active: row.active,
-            schedule: row.schedule_start ? {
-              start: row.schedule_start,
-              end: row.schedule_end,
-              recurring: row.schedule_recurring,
-            } : undefined,
+            schedule: row.schedule_start
+              ? {
+                  start: row.schedule_start,
+                  end: row.schedule_end,
+                  recurring: row.schedule_recurring,
+                }
+              : undefined,
             authority: row.authority,
             penalty: row.penalty,
           });
         } catch (rowError) {
-          console.error(
-            `Skipping malformed restricted_area row (id=${row?.id}):`,
-            rowError
-          );
+          console.error(`Skipping malformed restricted_area row (id=${row?.id}):`, rowError);
         }
       }
 
       // Merge database areas with defaults (database takes precedence by ID)
       const defaultAreas = this.restrictedAreas.filter(
-        (a) => !dbAreas.find((db) => db.id === a.id)
+        (a) => !dbAreas.find((db) => db.id === a.id),
       );
       this.restrictedAreas = [...dbAreas, ...defaultAreas];
       this.lastDatabaseRefresh = new Date();
-
+      return {
+        degraded: dbAreas.length === 0,
+        reason: dbAreas.length === 0 ? 'restricted_areas_table_empty' : undefined,
+        lastRefreshAt: this.lastDatabaseRefresh,
+      };
     } catch (error) {
       console.error('Failed to refresh restricted areas from database:', error);
-      // Keep using current areas (defaults or previous DB load)
+      // Keep using current areas (defaults or previous DB load) — but NEVER hide
+      // the failure from callers so SafetyAgent emits restricted_area_data_unavailable.
+      return {
+        degraded: true,
+        reason: error instanceof Error ? error.message : 'database_refresh_failed',
+        lastRefreshAt: this.lastDatabaseRefresh,
+      };
     }
   }
 
   /**
    * Ensure areas are fresh, refresh if needed.
-   * Public so the SafetyAgent hot path (checkRoute/checkWaypoint callers) can
-   * trigger the 5-minute refresh before consulting restricted areas.
+   * Returns explicit degradation metadata so callers can distinguish
+   * "verified clear" from "DB lookup degraded".
    */
-  async ensureFreshData(): Promise<void> {
-    if (!getPool()) return;
+  async ensureFreshData(): Promise<{
+    degraded: boolean;
+    reason?: string;
+    lastRefreshAt: Date | null;
+  }> {
+    if (!getPool()) {
+      return {
+        degraded: true,
+        reason: 'database_not_configured',
+        lastRefreshAt: this.lastDatabaseRefresh,
+      };
+    }
 
     const shouldRefresh =
       !this.lastDatabaseRefresh ||
       Date.now() - this.lastDatabaseRefresh.getTime() > this.REFRESH_INTERVAL_MS;
 
     if (shouldRefresh) {
-      await this.refreshFromDatabase();
+      return await this.refreshFromDatabase();
     }
+
+    return {
+      degraded: false,
+      lastRefreshAt: this.lastDatabaseRefresh,
+    };
+  }
+
+  /**
+   * Evaluate whether a seasonal schedule is active on the target passage date.
+   */
+  private isAreaActiveOnDate(area: RestrictedArea, targetDate?: Date): boolean {
+    if (!area.active) return false;
+    if (!area.schedule || !targetDate) return true;
+    const { start, end, recurring } = area.schedule;
+    if (!start || !end) return true;
+
+    const parseMonthDay = (s: string): number | null => {
+      const m = s.match(/(\d{1,2})[-/](\d{1,2})/);
+      if (m) return Number(m[1]) * 100 + Number(m[2]);
+      const parsed = new Date(s);
+      if (!Number.isNaN(parsed.getTime())) {
+        return (parsed.getUTCMonth() + 1) * 100 + parsed.getUTCDate();
+      }
+      return null;
+    };
+
+    if (recurring) {
+      const startMd = parseMonthDay(start);
+      const endMd = parseMonthDay(end);
+      if (startMd !== null && endMd !== null) {
+        const curMd = (targetDate.getUTCMonth() + 1) * 100 + targetDate.getUTCDate();
+        return startMd <= endMd
+          ? curMd >= startMd && curMd <= endMd
+          : curMd >= startMd || curMd <= endMd;
+      }
+    }
+
+    const startDt = new Date(start);
+    const endDt = new Date(end);
+    if (!Number.isNaN(startDt.getTime()) && !Number.isNaN(endDt.getTime())) {
+      return targetDate >= startDt && targetDate <= endDt;
+    }
+    return true;
   }
 
   /**
    * Check if a waypoint is within a restricted area
    */
-  checkWaypoint(waypoint: Waypoint): RestrictedArea[] {
+  checkWaypoint(waypoint: Waypoint, targetDate?: Date): RestrictedArea[] {
     const conflicts: RestrictedArea[] = [];
 
     for (const area of this.restrictedAreas) {
-      if (!area.active) continue;
+      if (!this.isAreaActiveOnDate(area, targetDate)) continue;
 
       if (area.bounds) {
         if (this.isPointInBounds(waypoint, area.bounds)) {
@@ -526,11 +599,11 @@ export class AreaChecker {
   /**
    * Check if route passes through any restricted areas
    */
-  checkRoute(waypoints: Waypoint[]): Map<string, RestrictedArea> {
+  checkRoute(waypoints: Waypoint[], targetDate?: Date): Map<string, RestrictedArea> {
     const conflicts = new Map<string, RestrictedArea>();
 
     for (const waypoint of waypoints) {
-      const waypointConflicts = this.checkWaypoint(waypoint);
+      const waypointConflicts = this.checkWaypoint(waypoint, targetDate);
       for (const conflict of waypointConflicts) {
         conflicts.set(conflict.id, conflict);
       }
@@ -572,7 +645,7 @@ export class AreaChecker {
 
       const pointConflicts = this.checkWaypoint(samplePoint);
       for (const conflict of pointConflicts) {
-        if (!conflicts.find(c => c.id === conflict.id)) {
+        if (!conflicts.find((c) => c.id === conflict.id)) {
           conflicts.push(conflict);
         }
       }
@@ -608,7 +681,9 @@ export class AreaChecker {
 
     let x: number, y: number, z: number;
     if (omega < 1e-10) {
-      x = x1; y = y1; z = z1;
+      x = x1;
+      y = y1;
+      z = z1;
     } else {
       const sinOmega = Math.sin(omega);
       const a = Math.sin((1 - fraction) * omega) / sinOmega;
@@ -656,8 +731,7 @@ export class AreaChecker {
       const xj = polygon[j].longitude;
       const yj = polygon[j].latitude;
 
-      const intersect = ((yi > y) !== (yj > y)) &&
-                       (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+      const intersect = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi;
       if (intersect) inside = !inside;
     }
 
@@ -669,7 +743,7 @@ export class AreaChecker {
    */
   addRestrictedArea(area: RestrictedArea): void {
     // Check if area already exists
-    const existingIndex = this.restrictedAreas.findIndex(a => a.id === area.id);
+    const existingIndex = this.restrictedAreas.findIndex((a) => a.id === area.id);
     if (existingIndex >= 0) {
       this.restrictedAreas[existingIndex] = area;
     } else {
@@ -682,7 +756,7 @@ export class AreaChecker {
    */
   removeRestrictedArea(areaId: string): boolean {
     const initialLength = this.restrictedAreas.length;
-    this.restrictedAreas = this.restrictedAreas.filter(a => a.id !== areaId);
+    this.restrictedAreas = this.restrictedAreas.filter((a) => a.id !== areaId);
     return this.restrictedAreas.length < initialLength;
   }
 
@@ -690,14 +764,14 @@ export class AreaChecker {
    * Get all active restricted areas
    */
   getActiveAreas(): RestrictedArea[] {
-    return this.restrictedAreas.filter(a => a.active);
+    return this.restrictedAreas.filter((a) => a.active);
   }
 
   /**
    * Get restricted areas of a specific type
    */
   getAreasByType(type: RestrictedArea['type']): RestrictedArea[] {
-    return this.restrictedAreas.filter(a => a.type === type && a.active);
+    return this.restrictedAreas.filter((a) => a.type === type && a.active);
   }
 
   /**
@@ -751,9 +825,7 @@ export class AreaChecker {
    * [west, east] spans. An antimeridian-crossing rectangle (west > east)
    * becomes [west, 180] and [-180, east].
    */
-  private splitLonSpan(
-    bounds: GeographicBounds
-  ): Array<{ west: number; east: number }> {
+  private splitLonSpan(bounds: GeographicBounds): Array<{ west: number; east: number }> {
     if (bounds.west > bounds.east) {
       return [
         { west: bounds.west, east: 180 },
@@ -768,7 +840,7 @@ export class AreaChecker {
    */
   async queryAreasNearPoint(
     point: Waypoint,
-    radiusNm: number = 50
+    radiusNm: number = 50,
   ): Promise<Array<{ area: RestrictedArea; distanceNm: number }>> {
     await this.ensureFreshData();
 
@@ -834,20 +906,12 @@ export class AreaChecker {
     // on contribute. Combining with min() (the old bug) let a point due north
     // of a box but longitudinally near its east edge report a tiny "distance to
     // area" and mis-order nearest-area results. Combine with sqrt instead.
-    const dLatDeg = Math.max(
-      0,
-      bounds.south - point.latitude,
-      point.latitude - bounds.north
-    );
-    const dLonDeg = Math.max(
-      0,
-      bounds.west - point.longitude,
-      point.longitude - bounds.east
-    );
+    const dLatDeg = Math.max(0, bounds.south - point.latitude, point.latitude - bounds.north);
+    const dLonDeg = Math.max(0, bounds.west - point.longitude, point.longitude - bounds.east);
 
     // Convert to nautical miles (approximate); scale longitude by cos(lat)
     const latNm = dLatDeg * 60;
-    const lonNm = dLonDeg * 60 * Math.cos(point.latitude * Math.PI / 180);
+    const lonNm = dLonDeg * 60 * Math.cos((point.latitude * Math.PI) / 180);
 
     return Math.sqrt(latNm * latNm + lonNm * lonNm);
   }
@@ -885,9 +949,14 @@ export class AreaChecker {
       return this.haversineDistance(point, start);
     }
 
-    const t = Math.max(0, Math.min(1,
-      ((point.longitude - start.longitude) * dx + (point.latitude - start.latitude) * dy) / lengthSquared
-    ));
+    const t = Math.max(
+      0,
+      Math.min(
+        1,
+        ((point.longitude - start.longitude) * dx + (point.latitude - start.latitude) * dy) /
+          lengthSquared,
+      ),
+    );
 
     const nearest: Waypoint = {
       latitude: start.latitude + t * dy,
@@ -902,17 +971,16 @@ export class AreaChecker {
    */
   private haversineDistance(p1: Waypoint, p2: Waypoint): number {
     const R = 3440.1; // Earth radius in nautical miles
-    const lat1 = p1.latitude * Math.PI / 180;
-    const lat2 = p2.latitude * Math.PI / 180;
-    const deltaLat = (p2.latitude - p1.latitude) * Math.PI / 180;
-    const deltaLon = (p2.longitude - p1.longitude) * Math.PI / 180;
+    const lat1 = (p1.latitude * Math.PI) / 180;
+    const lat2 = (p2.latitude * Math.PI) / 180;
+    const deltaLat = ((p2.latitude - p1.latitude) * Math.PI) / 180;
+    const deltaLon = ((p2.longitude - p1.longitude) * Math.PI) / 180;
 
-    const a = Math.sin(deltaLat / 2) * Math.sin(deltaLat / 2) +
-              Math.cos(lat1) * Math.cos(lat2) *
-              Math.sin(deltaLon / 2) * Math.sin(deltaLon / 2);
+    const a =
+      Math.sin(deltaLat / 2) * Math.sin(deltaLat / 2) +
+      Math.cos(lat1) * Math.cos(lat2) * Math.sin(deltaLon / 2) * Math.sin(deltaLon / 2);
     const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 
     return R * c;
   }
 }
-

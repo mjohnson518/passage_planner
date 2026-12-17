@@ -1,10 +1,11 @@
-"use client";
+'use client';
 
-import { useReducer } from "react";
-import { useQuery } from "@tanstack/react-query";
-import Link from "next/link";
-import { LifeBuoy, CheckCircle2, XCircle } from "lucide-react";
-import { Button } from "../ui/button";
+import { useReducer } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { authedFetch } from '../../lib/apiClient';
+import Link from 'next/link';
+import { LifeBuoy, CheckCircle2, XCircle } from 'lucide-react';
+import { Button } from '../ui/button';
 import {
   Dialog,
   DialogContent,
@@ -12,10 +13,10 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-} from "../ui/dialog";
-import { Checkbox } from "../ui/checkbox";
-import { toast } from "sonner";
-import { logger } from "../../lib/logger";
+} from '../ui/dialog';
+import { Checkbox } from '../ui/checkbox';
+import { toast } from 'sonner';
+import { logger } from '../../lib/logger';
 
 interface Contact {
   id: string;
@@ -52,12 +53,12 @@ interface DialogState {
 }
 
 type DialogAction =
-  | { type: "opened" }
-  | { type: "closed" }
-  | { type: "selectionInitialized"; ids: string[] }
-  | { type: "toggled"; id: string; checked: boolean }
-  | { type: "sendStarted" }
-  | { type: "sendSettled"; result: SendResult | null };
+  | { type: 'opened' }
+  | { type: 'closed' }
+  | { type: 'selectionInitialized'; ids: string[] }
+  | { type: 'toggled'; id: string; checked: boolean }
+  | { type: 'sendStarted' }
+  | { type: 'sendSettled'; result: SendResult | null };
 
 const initialDialogState: DialogState = {
   open: false,
@@ -68,22 +69,22 @@ const initialDialogState: DialogState = {
 
 function dialogReducer(state: DialogState, action: DialogAction): DialogState {
   switch (action.type) {
-    case "opened":
+    case 'opened':
       return { ...state, open: true };
-    case "closed":
+    case 'closed':
       // Reset on close so re-opening shows fresh state, not the last result.
       return { ...state, open: false, result: null };
-    case "selectionInitialized":
+    case 'selectionInitialized':
       return { ...state, selected: new Set(action.ids) };
-    case "toggled": {
+    case 'toggled': {
       const copy = new Set(state.selected);
       if (action.checked) copy.add(action.id);
       else copy.delete(action.id);
       return { ...state, selected: copy };
     }
-    case "sendStarted":
+    case 'sendStarted':
       return { ...state, sending: true, result: null };
-    case "sendSettled":
+    case 'sendSettled':
       return {
         ...state,
         sending: false,
@@ -102,46 +103,41 @@ export function SendFloatPlanButton({
   const [state, dispatch] = useReducer(dialogReducer, initialDialogState);
   const { open, selected, sending, result } = state;
 
-  const { data: contacts = null, isLoading: loadingContacts } = useQuery<
-    Contact[]
-  >({
-    queryKey: ["float-plan-contacts"],
+  const { data: contacts = null, isLoading: loadingContacts } = useQuery<Contact[]>({
+    queryKey: ['float-plan-contacts'],
     enabled: open,
     queryFn: async () => {
       try {
-        const res = await fetch("/api/float-plan-contacts", {
-          credentials: "include",
-        });
+        const res = await authedFetch('/api/float-plan-contacts');
         if (!res.ok) throw new Error(`Load failed (${res.status})`);
         const data: { contacts: Contact[] } = await res.json();
         dispatch({
-          type: "selectionInitialized",
+          type: 'selectionInitialized',
           ids: data.contacts.map((c) => c.id),
         });
         return data.contacts;
       } catch (error) {
-        logger.error("Failed to load contacts", { error: String(error) });
+        logger.error('Failed to load contacts', { error: String(error) });
         return [];
       }
     },
   });
 
   const handleOpenChange = (next: boolean) => {
-    dispatch(next ? { type: "opened" } : { type: "closed" });
+    dispatch(next ? { type: 'opened' } : { type: 'closed' });
   };
 
   const toggle = (id: string, checked: boolean) => {
-    dispatch({ type: "toggled", id, checked });
+    dispatch({ type: 'toggled', id, checked });
   };
 
   const handleSend = async () => {
     if (!passageId || selected.size === 0) return;
-    dispatch({ type: "sendStarted" });
+    dispatch({ type: 'sendStarted' });
     try {
-      const res = await fetch(`/api/passages/${passageId}/float-plan`, {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
+      const res = await authedFetch(`/api/passages/${passageId}/float-plan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ recipientIds: Array.from(selected) }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -153,34 +149,24 @@ export function SendFloatPlanButton({
         throw new Error(data.error ?? `Send failed (${res.status})`);
       }
       dispatch({
-        type: "sendSettled",
+        type: 'sendSettled',
         result: {
           delivery: data.deliveryStatus ?? {},
           sentAt: data.sentAt ?? null,
         },
       });
-      const okCount = Object.values(data.deliveryStatus ?? {}).filter(
-        (s) => s.ok,
-      ).length;
-      const failedCount = Object.values(data.deliveryStatus ?? {}).filter(
-        (s) => !s.ok,
-      ).length;
+      const okCount = Object.values(data.deliveryStatus ?? {}).filter((s) => s.ok).length;
+      const failedCount = Object.values(data.deliveryStatus ?? {}).filter((s) => !s.ok).length;
       if (failedCount === 0) {
-        toast.success(
-          `Float plan sent to ${okCount} contact${okCount === 1 ? "" : "s"}`,
-        );
+        toast.success(`Float plan sent to ${okCount} contact${okCount === 1 ? '' : 's'}`);
       } else if (okCount === 0) {
-        toast.error("Float plan failed to send to any recipients");
+        toast.error('Float plan failed to send to any recipients');
       } else {
-        toast.warning(
-          `Float plan sent to ${okCount}, failed for ${failedCount}`,
-        );
+        toast.warning(`Float plan sent to ${okCount}, failed for ${failedCount}`);
       }
     } catch (error) {
-      dispatch({ type: "sendSettled", result: null });
-      toast.error(
-        error instanceof Error ? error.message : "Failed to send float plan",
-      );
+      dispatch({ type: 'sendSettled', result: null });
+      toast.error(error instanceof Error ? error.message : 'Failed to send float plan');
     }
   };
 
@@ -195,8 +181,8 @@ export function SendFloatPlanButton({
         disabled={disabled}
         title={
           disabled
-            ? "Save the passage first, then send a float plan"
-            : "Send float plan to your emergency contacts"
+            ? 'Save the passage first, then send a float plan'
+            : 'Send float plan to your emergency contacts'
         }
       >
         <LifeBuoy className="h-4 w-4 mr-2" />
@@ -210,14 +196,12 @@ export function SendFloatPlanButton({
             <DialogDescription>
               {departureLabel && destinationLabel
                 ? `Choose who should receive the plan for ${departureLabel} → ${destinationLabel}.`
-                : "Choose who should receive this float plan."}
+                : 'Choose who should receive this float plan.'}
             </DialogDescription>
           </DialogHeader>
 
           {loadingContacts ? (
-            <p className="py-6 text-sm text-muted-foreground text-center">
-              Loading contacts…
-            </p>
+            <p className="py-6 text-sm text-muted-foreground text-center">Loading contacts…</p>
           ) : contacts === null ? null : contacts.length === 0 ? (
             <div className="py-6 space-y-3 text-center">
               <p className="text-sm text-muted-foreground">
@@ -245,9 +229,7 @@ export function SendFloatPlanButton({
                     <div className="min-w-0">
                       <p className="text-sm font-medium">{c.name}</p>
                       <p className="text-xs text-muted-foreground truncate">
-                        {r.ok
-                          ? `Delivered to ${c.email}`
-                          : `Failed: ${r.error ?? "unknown error"}`}
+                        {r.ok ? `Delivered to ${c.email}` : `Failed: ${r.error ?? 'unknown error'}`}
                       </p>
                     </div>
                   </li>
@@ -261,26 +243,17 @@ export function SendFloatPlanButton({
                   <Checkbox
                     id={`contact-${c.id}`}
                     checked={selected.has(c.id)}
-                    onCheckedChange={(checked) =>
-                      toggle(c.id, checked === true)
-                    }
+                    onCheckedChange={(checked) => toggle(c.id, checked === true)}
                     className="mt-1"
                   />
-                  <label
-                    htmlFor={`contact-${c.id}`}
-                    className="flex-1 cursor-pointer min-w-0"
-                  >
+                  <label htmlFor={`contact-${c.id}`} className="flex-1 cursor-pointer min-w-0">
                     <p className="text-sm font-medium">
                       {c.name}
                       {c.relationship && (
-                        <span className="text-xs text-muted-foreground ml-2">
-                          {c.relationship}
-                        </span>
+                        <span className="text-xs text-muted-foreground ml-2">{c.relationship}</span>
                       )}
                     </p>
-                    <p className="text-xs text-muted-foreground truncate">
-                      {c.email}
-                    </p>
+                    <p className="text-xs text-muted-foreground truncate">{c.email}</p>
                   </label>
                 </li>
               ))}
@@ -289,9 +262,8 @@ export function SendFloatPlanButton({
 
           {contacts && contacts.length > 0 && !result && (
             <p className="text-xs text-muted-foreground border-t border-border pt-3">
-              The PDF includes vessel, route, ETA, and instructions for the
-              recipient to follow if you are overdue. Helmwise will NOT alert
-              authorities automatically; your contact is.
+              The PDF includes vessel, route, ETA, and instructions for the recipient to follow if
+              you are overdue. Helmwise will NOT alert authorities automatically; your contact is.
             </p>
           )}
 
@@ -310,13 +282,10 @@ export function SendFloatPlanButton({
                   Cancel
                 </Button>
                 {contacts && contacts.length > 0 && (
-                  <Button
-                    onClick={handleSend}
-                    disabled={sending || selected.size === 0}
-                  >
+                  <Button onClick={handleSend} disabled={sending || selected.size === 0}>
                     {sending
-                      ? "Sending…"
-                      : `Send to ${selected.size} contact${selected.size === 1 ? "" : "s"}`}
+                      ? 'Sending…'
+                      : `Send to ${selected.size} contact${selected.size === 1 ? '' : 's'}`}
                   </Button>
                 )}
               </>

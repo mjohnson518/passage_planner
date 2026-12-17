@@ -1,23 +1,24 @@
-"use client";
+'use client';
 
-import { useState, useEffect, useRef, useReducer } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { useRouter } from "next/navigation";
-import { toast } from "sonner";
+import { useState, useEffect, useRef, useReducer } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { useRouter } from 'next/navigation';
+import { toast } from 'sonner';
 import {
   planPassage,
   PassagePlanningRequest,
   PassagePlanningResponse,
-} from "../../../lib/services/passagePlanningService";
+} from '../../../lib/services/passagePlanningService';
 import {
   comparePassages,
   type CompareResponse,
-} from "../../../lib/services/passagePlanningService";
-import { analytics } from "@/lib/analytics";
-import { logger } from "../../lib/logger";
-import { isInCoverage } from "../../../lib/coverage";
-import { useSocket } from "../../contexts/SocketContext";
-import type { PlannerFormData, Waypoint } from "./planner-form-types";
+} from '../../../lib/services/passagePlanningService';
+import { analytics } from '@/lib/analytics';
+import { logger } from '../../lib/logger';
+import { authedFetch } from '../../lib/apiClient';
+import { isInCoverage } from '../../../lib/coverage';
+import { useSocket } from '../../contexts/SocketContext';
+import type { PlannerFormData, Waypoint } from './planner-form-types';
 
 // --- Departure time handling ------------------------------------------------
 // Weather windows, tide lookups, and ETAs all chain from the departure
@@ -36,12 +37,9 @@ const MAX_PAST_DEPARTURE_MS = 60 * 60 * 1000;
  * midnight). A malformed explicit time returns an Invalid Date so validation
  * rejects it instead of guessing.
  */
-export function combineDeparture(
-  departureDate: Date,
-  departureTime?: string,
-): Date {
+export function combineDeparture(departureDate: Date, departureTime?: string): Date {
   const combined = new Date(departureDate.getTime());
-  if (departureTime !== undefined && departureTime.trim() !== "") {
+  if (departureTime !== undefined && departureTime.trim() !== '') {
     const match = /^(\d{1,2}):(\d{2})$/.exec(departureTime.trim());
     const hours = match ? Number(match[1]) : NaN;
     const minutes = match ? Number(match[2]) : NaN;
@@ -59,12 +57,12 @@ export function combineDeparture(
  */
 export function validateDeparture(departure: Date): string | null {
   if (Number.isNaN(departure.getTime())) {
-    return "Departure date/time is invalid. Re-select the departure date before planning.";
+    return 'Departure date/time is invalid. Re-select the departure date before planning.';
   }
   if (departure.getTime() < Date.now() - MAX_PAST_DEPARTURE_MS) {
     return (
-      "Departure time is more than 1 hour in the past. Pick a future date " +
-      "(the calendar sets midnight), or leave the default for an immediate departure."
+      'Departure time is more than 1 hour in the past. Pick a future date ' +
+      '(the calendar sets midnight), or leave the default for an immediate departure.'
     );
   }
   return null;
@@ -87,19 +85,19 @@ interface PlanningOptionsState {
 }
 
 type PlanningOptionsAction =
-  | { type: "setMultiModel"; value: boolean }
-  | { type: "setUsePolars"; value: boolean }
-  | { type: "setPolarVesselId"; value: string }
-  | { type: "initPolarVesselId"; value: string }
-  | { type: "setCrewCheckEnabled"; value: boolean }
-  | { type: "toggleCrew"; id: string; checked: boolean }
-  | { type: "setCompareEnabled"; value: boolean }
-  | { type: "setCompareCandidates"; value: string[] };
+  | { type: 'setMultiModel'; value: boolean }
+  | { type: 'setUsePolars'; value: boolean }
+  | { type: 'setPolarVesselId'; value: string }
+  | { type: 'initPolarVesselId'; value: string }
+  | { type: 'setCrewCheckEnabled'; value: boolean }
+  | { type: 'toggleCrew'; id: string; checked: boolean }
+  | { type: 'setCompareEnabled'; value: boolean }
+  | { type: 'setCompareCandidates'; value: string[] };
 
 const initialPlanningOptions: PlanningOptionsState = {
   multiModel: false,
   usePolars: false,
-  polarVesselId: "",
+  polarVesselId: '',
   crewCheckEnabled: false,
   selectedCrewIds: new Set(),
   compareEnabled: false,
@@ -111,28 +109,26 @@ function planningOptionsReducer(
   action: PlanningOptionsAction,
 ): PlanningOptionsState {
   switch (action.type) {
-    case "setMultiModel":
+    case 'setMultiModel':
       return { ...state, multiModel: action.value };
-    case "setUsePolars":
+    case 'setUsePolars':
       return { ...state, usePolars: action.value };
-    case "setPolarVesselId":
+    case 'setPolarVesselId':
       return { ...state, polarVesselId: action.value };
-    case "initPolarVesselId":
+    case 'initPolarVesselId':
       // Preserves "existing || first" — only fills an empty selection.
-      return state.polarVesselId
-        ? state
-        : { ...state, polarVesselId: action.value };
-    case "setCrewCheckEnabled":
+      return state.polarVesselId ? state : { ...state, polarVesselId: action.value };
+    case 'setCrewCheckEnabled':
       return { ...state, crewCheckEnabled: action.value };
-    case "toggleCrew": {
+    case 'toggleCrew': {
       const next = new Set(state.selectedCrewIds);
       if (action.checked) next.add(action.id);
       else next.delete(action.id);
       return { ...state, selectedCrewIds: next };
     }
-    case "setCompareEnabled":
+    case 'setCompareEnabled':
       return { ...state, compareEnabled: action.value };
-    case "setCompareCandidates":
+    case 'setCompareCandidates':
       return { ...state, compareCandidates: action.value };
     default:
       return state;
@@ -151,10 +147,10 @@ interface PlanResultState {
 }
 
 type PlanResultAction =
-  | { type: "setLoading"; value: boolean }
-  | { type: "setPassagePlan"; value: PassagePlanningResponse | null }
-  | { type: "setComparison"; value: CompareResponse | null }
-  | { type: "setSelectedCompareIndex"; value: number | null };
+  | { type: 'setLoading'; value: boolean }
+  | { type: 'setPassagePlan'; value: PassagePlanningResponse | null }
+  | { type: 'setComparison'; value: CompareResponse | null }
+  | { type: 'setSelectedCompareIndex'; value: number | null };
 
 const initialPlanResult: PlanResultState = {
   loading: false,
@@ -163,18 +159,15 @@ const initialPlanResult: PlanResultState = {
   selectedCompareIndex: null,
 };
 
-function planResultReducer(
-  state: PlanResultState,
-  action: PlanResultAction,
-): PlanResultState {
+function planResultReducer(state: PlanResultState, action: PlanResultAction): PlanResultState {
   switch (action.type) {
-    case "setLoading":
+    case 'setLoading':
       return { ...state, loading: action.value };
-    case "setPassagePlan":
+    case 'setPassagePlan':
       return { ...state, passagePlan: action.value };
-    case "setComparison":
+    case 'setComparison':
       return { ...state, comparison: action.value };
-    case "setSelectedCompareIndex":
+    case 'setSelectedCompareIndex':
       return { ...state, selectedCompareIndex: action.value };
     default:
       return state;
@@ -184,7 +177,7 @@ function planResultReducer(
 export function usePlannerState() {
   const { connected, agentStatuses, subscribe, unsubscribe } = useSocket();
   const { back } = useRouter();
-  const [activeTab, setActiveTab] = useState("route");
+  const [activeTab, setActiveTab] = useState('route');
   // The Redis-side passage id captured from POST /api/passages once the user
   // saves the plan. Drives the Send Float Plan button (S1) — disabled until
   // the user saves, since float plans need a stable passage id to reference.
@@ -192,26 +185,19 @@ export function usePlannerState() {
 
   // Async planning outcome (loading / resolved plan / R3 comparison). One
   // reducer because these are set together at every call site.
-  const [planResult, dispatchPlanResult] = useReducer(
-    planResultReducer,
-    initialPlanResult,
-  );
+  const [planResult, dispatchPlanResult] = useReducer(planResultReducer, initialPlanResult);
   const { loading, passagePlan, comparison, selectedCompareIndex } = planResult;
-  const setLoading = (value: boolean) =>
-    dispatchPlanResult({ type: "setLoading", value });
+  const setLoading = (value: boolean) => dispatchPlanResult({ type: 'setLoading', value });
   const setPassagePlan = (value: PassagePlanningResponse | null) =>
-    dispatchPlanResult({ type: "setPassagePlan", value });
+    dispatchPlanResult({ type: 'setPassagePlan', value });
   const setComparison = (value: CompareResponse | null) =>
-    dispatchPlanResult({ type: "setComparison", value });
+    dispatchPlanResult({ type: 'setComparison', value });
   const setSelectedCompareIndex = (value: number | null) =>
-    dispatchPlanResult({ type: "setSelectedCompareIndex", value });
+    dispatchPlanResult({ type: 'setSelectedCompareIndex', value });
 
   // Opt-in planning options (R1 multi-model, V1 polar, F1 crew, R3 compare).
   // Grouped into one reducer — see planningOptionsReducer above.
-  const [options, dispatchOptions] = useReducer(
-    planningOptionsReducer,
-    initialPlanningOptions,
-  );
+  const [options, dispatchOptions] = useReducer(planningOptionsReducer, initialPlanningOptions);
   const {
     multiModel,
     usePolars,
@@ -221,42 +207,49 @@ export function usePlannerState() {
     compareEnabled,
     compareCandidates,
   } = options;
-  const setMultiModel = (value: boolean) =>
-    dispatchOptions({ type: "setMultiModel", value });
-  const setUsePolars = (value: boolean) =>
-    dispatchOptions({ type: "setUsePolars", value });
-  const setPolarVesselId = (value: string) =>
-    dispatchOptions({ type: "setPolarVesselId", value });
+  const setMultiModel = (value: boolean) => dispatchOptions({ type: 'setMultiModel', value });
+  const setUsePolars = (value: boolean) => dispatchOptions({ type: 'setUsePolars', value });
+  const setPolarVesselId = (value: string) => dispatchOptions({ type: 'setPolarVesselId', value });
   const setCrewCheckEnabled = (value: boolean) =>
-    dispatchOptions({ type: "setCrewCheckEnabled", value });
+    dispatchOptions({ type: 'setCrewCheckEnabled', value });
   const setCompareEnabled = (value: boolean) =>
-    dispatchOptions({ type: "setCompareEnabled", value });
+    dispatchOptions({ type: 'setCompareEnabled', value });
   const setCompareCandidates = (value: string[]) =>
-    dispatchOptions({ type: "setCompareCandidates", value });
+    dispatchOptions({ type: 'setCompareCandidates', value });
   const toggleCrew = (id: string, checked: boolean) =>
-    dispatchOptions({ type: "toggleCrew", id, checked });
+    dispatchOptions({ type: 'toggleCrew', id, checked });
   // Tier check for the compare feature (hard gate). Fetched once on mount via
   // react-query. Fails closed: `tierLocked` is true while the query is
   // loading and on any error (non-ok response or thrown), matching the prior
   // useState(true) default + fail-closed catch behavior.
   const { data: tierData } = useQuery({
-    queryKey: ["planner", "profile-tier"],
+    queryKey: ['planner', 'entitlements'],
     queryFn: async () => {
-      const res = await fetch("/api/profile", { credentials: "include" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return (await res.json()) as { subscription_tier?: string };
+      const res = await authedFetch('/api/entitlements');
+      if (res.ok) {
+        const d = await res.json();
+        return {
+          subscription_tier: d?.entitlements?.effectiveTier ?? 'free',
+          voyageCredits: d?.entitlements?.voyageCredits ?? 0,
+        };
+      }
+      // Backwards-compatible fallback to /api/profile with Bearer auth
+      const fallback = await authedFetch('/api/profile');
+      if (!fallback.ok) throw new Error(`HTTP ${fallback.status}`);
+      return (await fallback.json()) as {
+        subscription_tier?: string;
+        voyageCredits?: number;
+      };
     },
   });
-  const tierLocked = (tierData?.subscription_tier ?? "free") === "free";
-  // V1 — fetch the user's vessel list once we know they're Premium. Polar
-  // routing requires picking a vessel; the checkbox UI gates on a non-empty
-  // vessel list. Best-effort — polar checkbox just won't render if vessels
-  // fail to load (query disabled while tier-locked).
+  const tierLocked =
+    (tierData?.subscription_tier ?? 'free') === 'free' && (tierData?.voyageCredits ?? 0) === 0;
+  // V1 — fetch the user's vessel list with Bearer auth.
   const { data: vesselsData } = useQuery({
-    queryKey: ["planner", "vessels"],
+    queryKey: ['planner', 'vessels'],
     enabled: !tierLocked,
     queryFn: async () => {
-      const res = await fetch("/api/vessels", { credentials: "include" });
+      const res = await authedFetch('/api/vessels');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return (await res.json()) as {
         vessels: Array<{ id: string; name: string }>;
@@ -264,24 +257,18 @@ export function usePlannerState() {
     },
   });
   const polarVessels = vesselsData?.vessels ?? [];
-  // Initialize the polar vessel selection to the first vessel once the list
-  // loads (preserves prior "existing || data.vessels[0].id" behavior).
   useEffect(() => {
     const first = vesselsData?.vessels?.[0]?.id;
     if (first) {
-      dispatchOptions({ type: "initPolarVesselId", value: first });
+      dispatchOptions({ type: 'initPolarVesselId', value: first });
     }
   }, [vesselsData]);
-  // F1 — fetch crew certs (Pro only); returns 403 on Premium/Free, which
-  // we treat as "no certs tracked" so the checkbox simply won't render.
-  // Best-effort — UI hides if fetch fails (query disabled while tier-locked).
+  // F1 — fetch crew certs (Pro only) with Bearer auth.
   const { data: crewData } = useQuery({
-    queryKey: ["planner", "crew-certifications"],
+    queryKey: ['planner', 'crew-certifications'],
     enabled: !tierLocked,
     queryFn: async () => {
-      const res = await fetch("/api/account/crew-certifications", {
-        credentials: "include",
-      });
+      const res = await authedFetch('/api/account/crew-certifications');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return (await res.json()) as {
         certifications: Array<{
@@ -297,12 +284,12 @@ export function usePlannerState() {
   const crewCerts = crewData?.certifications ?? [];
 
   const [formData, setFormData] = useState<PlannerFormData>({
-    departure: "",
-    destination: "",
+    departure: '',
+    destination: '',
     departureCoords: { latitude: 0, longitude: 0 }, // Will be set by autocomplete
     destinationCoords: { latitude: 0, longitude: 0 }, // Will be set by autocomplete
     departureDate: new Date(),
-    boat: "",
+    boat: '',
     cruiseSpeed: 6,
     maxSpeed: 8,
     draft: 0,
@@ -332,28 +319,16 @@ export function usePlannerState() {
   useEffect(() => {
     const handleUpdate = (update: any) => {
       switch (update.type) {
-        case "planning_started":
-          toast.info(
-            "Planning started - AI agents are working on your passage plan",
-          );
+        case 'planning_started':
+          toast.info('Planning started - AI agents are working on your passage plan');
           break;
-        case "agent_active":
+        case 'agent_active':
           toast.info(`${update.agent}: ${update.status}`);
           break;
-        case "planning_completed":
+        case 'planning_completed':
           setPassagePlan(update.plan);
           setLoading(false);
-          if (update.plan?.status === "ROUTE_INFEASIBLE") {
-            // Never celebrate a route that crosses land — and never count it
-            // as a created passage in analytics.
-            toast.error("Route not navigable — see details");
-            analytics.track("passage_infeasible", {
-              departure_port: formLabelsRef.current.departure,
-              destination_port: formLabelsRef.current.destination,
-            });
-            break;
-          }
-          toast.success("Passage plan complete!");
+          toast.success('Passage plan complete!');
 
           // Track successful passage creation
           analytics.trackPassageCreated({
@@ -364,7 +339,7 @@ export function usePlannerState() {
             destination_port: formLabelsRef.current.destination,
           });
           break;
-        case "planning_error":
+        case 'planning_error':
           setLoading(false);
           toast.error(`Planning failed: ${update.error}`);
           break;
@@ -378,7 +353,7 @@ export function usePlannerState() {
   const addWaypoint = () => {
     const newWaypoint: Waypoint = {
       id: Date.now().toString(),
-      name: "",
+      name: '',
     };
     setFormData((prev) => ({
       ...prev,
@@ -393,88 +368,50 @@ export function usePlannerState() {
     }));
   };
 
-  /**
-   * Merge a partial update into one waypoint. The editor sends `{ name }`
-   * (with coordinates explicitly cleared) while the user types, and
-   * `{ name, latitude, longitude }` when a dropdown location is picked —
-   * so a row's coordinates can never silently point at a previously
-   * selected place after the label was edited.
-   */
-  const updateWaypoint = (id: string, patch: Partial<Omit<Waypoint, "id">>) => {
+  const updateWaypoint = (id: string, name: string) => {
     setFormData((prev) => ({
       ...prev,
-      waypoints: prev.waypoints.map((w) =>
-        w.id === id ? { ...w, ...patch } : w,
-      ),
+      waypoints: prev.waypoints.map((w) => (w.id === id ? { ...w, name } : w)),
     }));
   };
 
-  /** Move a waypoint one position up or down; no-op at the boundaries. */
-  const moveWaypoint = (id: string, direction: "up" | "down") => {
+  const moveWaypoint = (id: string, direction: 'up' | 'down') => {
     setFormData((prev) => {
       const idx = prev.waypoints.findIndex((w) => w.id === id);
-      const target = direction === "up" ? idx - 1 : idx + 1;
-      if (idx === -1 || target < 0 || target >= prev.waypoints.length) {
-        return prev;
-      }
-      const waypoints = [...prev.waypoints];
-      [waypoints[idx], waypoints[target]] = [waypoints[target], waypoints[idx]];
-      return { ...prev, waypoints };
+      if (idx === -1) return prev;
+      const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= prev.waypoints.length) return prev;
+      const next = [...prev.waypoints];
+      const [item] = next.splice(idx, 1);
+      next.splice(targetIdx, 0, item);
+      return { ...prev, waypoints: next };
     });
   };
 
   const handleSubmit = async () => {
     if (!formData.departure || !formData.destination) {
-      toast.error("Please enter departure and destination ports");
+      toast.error('Please enter departure and destination ports');
       return;
     }
 
-    // Auto-match coordinates if not set
-    if (formData.departureCoords.latitude === 0 && formData.departure) {
+    // Check both lat AND lon === 0 (Null Island) so ports on the Equator or Prime Meridian are valid
+    if (
+      formData.departureCoords.latitude === 0 &&
+      formData.departureCoords.longitude === 0 &&
+      formData.departure
+    ) {
       toast.error(
-        "Could not determine coordinates for departure port. Please select from the dropdown.",
+        'Could not determine coordinates for departure port. Please select from the dropdown.',
       );
       return;
     }
-    if (formData.destinationCoords.latitude === 0 && formData.destination) {
+    if (
+      formData.destinationCoords.latitude === 0 &&
+      formData.destinationCoords.longitude === 0 &&
+      formData.destination
+    ) {
       toast.error(
-        "Could not determine coordinates for destination port. Please select from the dropdown.",
-      );
-      return;
-    }
-
-    // A waypoint row without coordinates is INVALID — block the submit and
-    // name the row rather than silently dropping it (silently dropping user
-    // waypoints is the exact defect this editor replaced). Legacy persisted
-    // rows (name-only, pre-coordinate schema) land here too.
-    const missingIdx = formData.waypoints.findIndex(
-      (w) => !Number.isFinite(w.latitude) || !Number.isFinite(w.longitude),
-    );
-    if (missingIdx !== -1) {
-      const label = formData.waypoints[missingIdx].name?.trim();
-      toast.error(
-        `Waypoint ${missingIdx + 1}${label ? ` ("${label}")` : ""} has no location — pick from the dropdown or remove it.`,
-      );
-      return;
-    }
-    // Ordered, coordinate-bearing waypoints for the wire (validated above).
-    const requestWaypoints = formData.waypoints.map((w) => ({
-      latitude: w.latitude as number,
-      longitude: w.longitude as number,
-      ...(w.name.trim() ? { name: w.name.trim() } : {}),
-    }));
-
-    // Loop routes (departure == destination) are legal ONLY with at least
-    // one waypoint — matches the backend contract; a zero-length
-    // out-and-back is meaningless.
-    const isLoop =
-      formData.departureCoords.latitude ===
-        formData.destinationCoords.latitude &&
-      formData.departureCoords.longitude ===
-        formData.destinationCoords.longitude;
-    if (isLoop && requestWaypoints.length === 0) {
-      toast.error(
-        "Departure and destination are the same place — add at least one waypoint to plan a loop route.",
+        'Could not determine coordinates for destination port. Please select from the dropdown.',
       );
       return;
     }
@@ -492,17 +429,14 @@ export function usePlannerState() {
     if (!departureInCoverage || !destinationInCoverage) {
       toast.warning(
         "This passage extends outside Helmwise's validated coverage region. " +
-          "Tidal accuracy and hazard detection are degraded — verify with official sources.",
+          'Tidal accuracy and hazard detection are degraded — verify with official sources.',
         { duration: 8000 },
       );
     }
 
     // Combine date + optional time-of-day and validate BEFORE submitting —
     // never silently plan against "now" when the picked departure is bad.
-    const departureAt = combineDeparture(
-      formData.departureDate,
-      formData.departureTime,
-    );
+    const departureAt = combineDeparture(formData.departureDate, formData.departureTime);
     const departureError = validateDeparture(departureAt);
     if (departureError) {
       toast.error(departureError);
@@ -511,9 +445,23 @@ export function usePlannerState() {
 
     setLoading(true);
     setPassagePlan(null);
+    setSavedPassageId(null);
 
     try {
-      // Use coordinates from autocomplete or defaults
+      const coordinateWaypoints = formData.waypoints
+        .filter(
+          (w) =>
+            typeof w.lat === 'number' &&
+            typeof w.lng === 'number' &&
+            Number.isFinite(w.lat) &&
+            Number.isFinite(w.lng),
+        )
+        .map((w) => ({
+          latitude: w.lat as number,
+          longitude: w.lng as number,
+          name: w.name || undefined,
+        }));
+
       const planRequest: PassagePlanningRequest = {
         departure: {
           latitude: formData.departureCoords.latitude,
@@ -526,24 +474,24 @@ export function usePlannerState() {
           longitude: formData.destinationCoords.longitude,
           name: formData.destination,
         },
+        ...(coordinateWaypoints.length > 0 ? { waypoints: coordinateWaypoints } : {}),
+        routing: 'auto-avoid',
         vessel: {
           cruiseSpeed: formData.cruiseSpeed,
           draft: formData.draft > 0 ? formData.draft : 5.5,
-          crewExperience: "advanced",
+          crewExperience:
+            ((formData as any).crewExperience as
+              | 'novice'
+              | 'intermediate'
+              | 'advanced'
+              | 'professional') || 'intermediate',
           crewSize: formData.crewSize || 2,
         },
         multiModel,
         usePolars,
         vesselId: usePolars && polarVesselId ? polarVesselId : undefined,
         crewIds:
-          crewCheckEnabled && selectedCrewIds.size > 0
-            ? Array.from(selectedCrewIds)
-            : undefined,
-        // Ordered user waypoints (validated above — every one has
-        // coordinates). Routing is sent explicitly so the intent is on the
-        // wire even if the server default ever changes.
-        waypoints: requestWaypoints.length > 0 ? requestWaypoints : undefined,
-        routing: "auto-avoid",
+          crewCheckEnabled && selectedCrewIds.size > 0 ? Array.from(selectedCrewIds) : undefined,
       };
 
       // R3 — if multi-window comparison is enabled with at least one
@@ -557,37 +505,29 @@ export function usePlannerState() {
           })
           .filter((s): s is string => s !== null);
         if (isoCandidates.length === 0) {
-          toast.error("Pick at least one valid departure time.");
+          toast.error('Pick at least one valid departure time.');
           setLoading(false);
           return;
         }
         const cmp = await comparePassages(planRequest, isoCandidates);
         if (cmp.upgradeRequired) {
-          toast.error(cmp.summary?.[0] ?? "Premium subscription required.");
+          toast.error(cmp.summary?.[0] ?? 'Premium subscription required.');
           setLoading(false);
           return;
         }
         setComparison(cmp);
-        const initialIdx =
-          cmp.bestIndex ?? cmp.candidates.findIndex((c) => c.status === "ok");
+        const initialIdx = cmp.bestIndex ?? cmp.candidates.findIndex((c) => c.status === 'ok');
         setSelectedCompareIndex(initialIdx >= 0 ? initialIdx : null);
         const selected = initialIdx >= 0 ? cmp.candidates[initialIdx] : null;
         // Render the MAPPED analyze shape (`analysis`), never the raw
         // internal `plan` — the results renderer crashes on the raw shape.
-        if (selected && selected.status === "ok" && selected.analysis) {
+        if (selected && selected.status === 'ok' && selected.analysis) {
           setPassagePlan(selected.analysis);
-          if (selected.analysis.status === "ROUTE_INFEASIBLE") {
-            // Belt-and-braces: the backend excludes infeasible candidates
-            // from bestIndex, but the first-available fallback can still
-            // land here — never celebrate an unnavigable route.
-            toast.error("Route not navigable — see details");
-          } else {
-            toast.success(
-              `Compared ${cmp.candidates.length} windows. Showing ${cmp.bestIndex === initialIdx ? "best" : "first available"} candidate.`,
-            );
-          }
+          toast.success(
+            `Compared ${cmp.candidates.length} windows. Showing ${cmp.bestIndex === initialIdx ? 'best' : 'first available'} candidate.`,
+          );
         } else {
-          toast.error("All candidate plans failed. Check your inputs.");
+          toast.error('All candidate plans failed. Check your inputs.');
         }
         setLoading(false);
         return;
@@ -601,20 +541,17 @@ export function usePlannerState() {
       setPassagePlan(result);
       setLoading(false);
 
-      if (result.status === "ROUTE_INFEASIBLE") {
-        // The plan renders (banner + map showing WHERE it crosses land) but
-        // is never celebrated as a success, and never counted as a created
-        // passage in analytics — distinct event instead.
-        toast.error("Route not navigable — see details");
-        analytics.track("passage_infeasible", {
-          distance_nm: result.route?.distance ?? null,
-          departure_port: formData.departure,
-          destination_port: formData.destination,
-        });
-        return;
+      if (result.status === 'ROUTE_INFEASIBLE') {
+        toast.error(
+          'Route crosses land and is NOT navigable. Add offshore waypoints before departing.',
+        );
+      } else if (result.status === 'SAFETY_UNVERIFIED') {
+        toast.error(
+          'Safety checks could not be verified — manual verification required before departure.',
+        );
+      } else {
+        toast.success('Passage plan & Watch Officer briefing complete!');
       }
-
-      toast.success("Passage plan complete - all 6 data sources loaded!");
 
       // Track successful passage creation
       analytics.trackPassageCreated({
@@ -626,8 +563,8 @@ export function usePlannerState() {
       });
     } catch (error: any) {
       setLoading(false);
-      toast.error(error.message || "Failed to create passage plan");
-      logger.error("Passage planning failed", {
+      toast.error(error.message || 'Failed to create passage plan');
+      logger.error('Passage planning failed', {
         error: String(error),
         departure: formData.departure,
         destination: formData.destination,
@@ -639,7 +576,7 @@ export function usePlannerState() {
     const candidate = comparison?.candidates[idx];
     // `analysis` is the analyze-endpoint shape the renderer expects; the raw
     // `plan` field crashes it.
-    if (candidate && candidate.status === "ok" && candidate.analysis) {
+    if (candidate && candidate.status === 'ok' && candidate.analysis) {
       setSelectedCompareIndex(idx);
       setPassagePlan(candidate.analysis);
     }

@@ -4,13 +4,10 @@ import {
   OpenMeteoTidalService,
   CacheManager,
   loggerRedactOptions,
-} from "@passage-planner/shared";
-import { Logger } from "pino";
-import pino from "pino";
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-} from "@modelcontextprotocol/sdk/types.js";
+} from '@passage-planner/shared';
+import { Logger } from 'pino';
+import pino from 'pino';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
 /**
  * SAFETY-CRITICAL: Hard ceiling on how old cached tidal data may be before we
@@ -29,7 +26,7 @@ export class StaleTidalError extends Error {
       `Tidal data is ${ageHours.toFixed(1)} hours old (max 24). Refusing to return — ` +
         `stale predictions cannot safely drive depth or window decisions. Refresh from NOAA.`,
     );
-    this.name = "StaleTidalError";
+    this.name = 'StaleTidalError';
   }
 }
 
@@ -58,9 +55,9 @@ export class TidalAgent extends BaseAgent {
 
   constructor() {
     const logger = pino({
-      level: process.env.LOG_LEVEL || "info",
+      level: process.env.LOG_LEVEL || 'info',
       transport: {
-        target: "pino-pretty",
+        target: 'pino-pretty',
         options: { colorize: true },
       },
       ...loggerRedactOptions,
@@ -68,10 +65,9 @@ export class TidalAgent extends BaseAgent {
 
     super(
       {
-        name: "Tidal Analysis Agent",
-        version: "2.0.0",
-        description:
-          "Provides real-time tidal predictions and navigation windows using NOAA data",
+        name: 'Tidal Analysis Agent',
+        version: '2.0.0',
+        description: 'Provides real-time tidal predictions and navigation windows using NOAA data',
         healthCheckInterval: 30000,
       },
       logger,
@@ -87,7 +83,7 @@ export class TidalAgent extends BaseAgent {
   protected getAgentSpecificHealth(): any {
     return {
       tidalServiceActive: true,
-      cacheStatus: "active",
+      cacheStatus: 'active',
       lastPredictionTime: new Date(),
     };
   }
@@ -98,62 +94,60 @@ export class TidalAgent extends BaseAgent {
       return {
         tools: [
           {
-            name: "get_tidal_stations",
-            description: "Find nearby tidal stations",
+            name: 'get_tidal_stations',
+            description: 'Find nearby tidal stations',
             inputSchema: {
-              type: "object",
+              type: 'object',
               properties: {
-                latitude: { type: "number", minimum: -90, maximum: 90 },
-                longitude: { type: "number", minimum: -180, maximum: 180 },
+                latitude: { type: 'number', minimum: -90, maximum: 90 },
+                longitude: { type: 'number', minimum: -180, maximum: 180 },
                 radius: {
-                  type: "number",
+                  type: 'number',
                   minimum: 1,
                   maximum: 100,
                   default: 50,
                 },
               },
-              required: ["latitude", "longitude"],
+              required: ['latitude', 'longitude'],
             },
           },
           {
-            name: "get_tides",
-            description:
-              "Get tidal predictions for a location or specific station",
+            name: 'get_tides',
+            description: 'Get tidal predictions for a location or specific station',
             inputSchema: {
-              type: "object",
+              type: 'object',
               properties: {
                 stationId: {
-                  type: "string",
+                  type: 'string',
                   description: 'Station ID or "nearest" to auto-find',
                 },
-                latitude: { type: "number", minimum: -90, maximum: 90 },
-                longitude: { type: "number", minimum: -180, maximum: 180 },
-                startDate: { type: "string", format: "date-time" },
-                endDate: { type: "string", format: "date-time" },
+                latitude: { type: 'number', minimum: -90, maximum: 90 },
+                longitude: { type: 'number', minimum: -180, maximum: 180 },
+                startDate: { type: 'string', format: 'date-time' },
+                endDate: { type: 'string', format: 'date-time' },
               },
-              required: ["startDate", "endDate"],
+              required: ['startDate', 'endDate'],
             },
           },
           {
-            name: "calculate_tidal_windows",
-            description:
-              "Calculate safe navigation windows based on draft and clearance",
+            name: 'calculate_tidal_windows',
+            description: 'Calculate safe navigation windows based on draft and clearance',
             inputSchema: {
-              type: "object",
+              type: 'object',
               properties: {
-                stationId: { type: "string" },
-                startDate: { type: "string", format: "date-time" },
-                endDate: { type: "string", format: "date-time" },
+                stationId: { type: 'string' },
+                startDate: { type: 'string', format: 'date-time' },
+                endDate: { type: 'string', format: 'date-time' },
                 requiredDepth: {
-                  type: "number",
-                  description: "Required water depth in feet",
+                  type: 'number',
+                  description: 'Required water depth in feet',
                 },
                 bridgeClearance: {
-                  type: "number",
-                  description: "Required bridge clearance in feet (optional)",
+                  type: 'number',
+                  description: 'Required bridge clearance in feet (optional)',
                 },
               },
-              required: ["stationId", "startDate", "endDate", "requiredDepth"],
+              required: ['stationId', 'startDate', 'endDate', 'requiredDepth'],
             },
           },
         ],
@@ -166,20 +160,20 @@ export class TidalAgent extends BaseAgent {
 
       try {
         switch (name) {
-          case "get_tidal_stations":
+          case 'get_tidal_stations':
             return await this.getTidalStations(args);
 
-          case "get_tides":
+          case 'get_tides':
             return await this.getTides(args);
 
-          case "calculate_tidal_windows":
+          case 'calculate_tidal_windows':
             return await this.calculateTidalWindows(args);
 
           default:
             throw new Error(`Unknown tool: ${name}`);
         }
       } catch (error) {
-        this.logger.error({ error, tool: name }, "Tool execution failed");
+        this.logger.error({ error, tool: name }, 'Tool execution failed');
         throw error;
       }
     });
@@ -189,30 +183,26 @@ export class TidalAgent extends BaseAgent {
     const { latitude, longitude, radius = 50 } = args;
 
     try {
-      const stations = await this.tidalService.findNearestStations(
-        latitude,
-        longitude,
-        radius,
-      );
+      const stations = await this.tidalService.findNearestStations(latitude, longitude, radius);
 
       return {
         content: [
           {
-            type: "text",
+            type: 'text',
             text: `Found ${stations.length} tidal stations within ${radius}nm of ${latitude.toFixed(2)}°, ${longitude.toFixed(2)}°`,
           },
           {
-            type: "data",
+            type: 'data',
             data: stations,
           },
         ],
       };
     } catch (error) {
-      this.logger.error({ error, args }, "Failed to get tidal stations");
+      this.logger.error({ error, args }, 'Failed to get tidal stations');
       return {
         content: [
           {
-            type: "text",
+            type: 'text',
             text: `Unable to retrieve tidal stations: ${(error as Error).message}`,
           },
         ],
@@ -227,7 +217,7 @@ export class TidalAgent extends BaseAgent {
     try {
       // If stationId is 'nearest' or not provided, find nearest station by coordinates
       let resolvedStationId = stationId;
-      if (!stationId || stationId === "nearest") {
+      if (!stationId || stationId === 'nearest') {
         // Use == null (not falsy): latitude 0 (equator) and longitude 0 (prime
         // meridian — English Channel / Bay of Biscay, a common sailing area
         // served by the modelled-tide fallback below) are valid coordinates.
@@ -235,8 +225,8 @@ export class TidalAgent extends BaseAgent {
           return {
             content: [
               {
-                type: "text",
-                text: "Either stationId or latitude/longitude coordinates are required",
+                type: 'text',
+                text: 'Either stationId or latitude/longitude coordinates are required',
               },
             ],
             isError: true,
@@ -244,11 +234,7 @@ export class TidalAgent extends BaseAgent {
         }
 
         // Find nearest station
-        const stations = await this.tidalService.findNearestStations(
-          latitude,
-          longitude,
-          50,
-        );
+        const stations = await this.tidalService.findNearestStations(latitude, longitude, 50);
         if (stations.length === 0) {
           // Outside NOAA coverage — fall back to modelled global tides.
           // Open-Meteo's sea_level_height_msl gives a globally-available
@@ -259,15 +245,19 @@ export class TidalAgent extends BaseAgent {
           // for open-coast planning with a known accuracy band).
           this.logger.info(
             { latitude, longitude },
-            "No NOAA station within 50nm; using modelled global tides",
+            'No NOAA station within 50nm; using modelled global tides',
           );
           const modelled = await this.modelledTideService.getTideForecast(
             latitude,
             longitude,
-            Math.ceil(
-              (new Date(endDate).getTime() - new Date(startDate).getTime()) /
-                (24 * 60 * 60 * 1000),
+            Math.max(
+              1,
+              Math.ceil(
+                (new Date(endDate).getTime() - new Date(startDate).getTime()) /
+                  (24 * 60 * 60 * 1000),
+              ),
             ),
+            new Date(startDate),
           );
           // SAFETY CRITICAL: modelled tides must pass the SAME 24h freshness
           // gate as station tides. OpenMeteoTidalService replays its cache
@@ -284,12 +274,12 @@ export class TidalAgent extends BaseAgent {
                 longitude,
                 fetchedAt: modelled.fetchedAt,
               },
-              "Refusing to return stale modelled tidal predictions",
+              'Refusing to return stale modelled tidal predictions',
             );
             return {
               content: [
                 {
-                  type: "text",
+                  type: 'text',
                   text: `Unable to retrieve tidal predictions: ${(staleError as Error).message}`,
                 },
               ],
@@ -302,19 +292,19 @@ export class TidalAgent extends BaseAgent {
             // this as "tides look calm". Surface it as unavailable so the
             // planner does not treat absence of data as absence of tide.
             modelledWarnings.push(
-              "⚠️ MODELLED TIDE UNAVAILABLE - no high/low water could be resolved for this location; verify tidal conditions from an official tide table before departure",
+              '⚠️ MODELLED TIDE UNAVAILABLE - no high/low water could be resolved for this location; verify tidal conditions from an official tide table before departure',
             );
           }
           return {
             content: [
               {
-                type: "text",
+                type: 'text',
                 text:
                   `Modelled global tide forecast for ${latitude.toFixed(2)}°, ${longitude.toFixed(2)}° ` +
                   `(${modelled.predictions.length} highs/lows over the requested window). ${modelled.caveat}`,
               },
               {
-                type: "data",
+                type: 'data',
                 data: {
                   station: null,
                   predictions: modelled.predictions.map((p) => ({
@@ -325,10 +315,10 @@ export class TidalAgent extends BaseAgent {
                   extremes: modelled.predictions.map((p) => ({
                     time: p.t,
                     height: p.v,
-                    type: p.type === "H" ? "high" : "low",
+                    type: p.type === 'H' ? 'high' : 'low',
                   })),
-                  datum: "MSL",
-                  units: "metric",
+                  datum: 'MSL',
+                  units: 'metric',
                   source: modelled.source,
                   modelled: true,
                   caveat: modelled.caveat,
@@ -346,7 +336,7 @@ export class TidalAgent extends BaseAgent {
             longitude,
             station: stations[0].name,
           },
-          "Found nearest tidal station",
+          'Found nearest tidal station',
         );
       }
 
@@ -371,12 +361,12 @@ export class TidalAgent extends BaseAgent {
             stationId: resolvedStationId,
             fetchedAt: predictions.fetchedAt,
           },
-          "Refusing to return stale tidal predictions",
+          'Refusing to return stale tidal predictions',
         );
         return {
           content: [
             {
-              type: "text",
+              type: 'text',
               text: `Unable to retrieve tidal predictions: ${(staleError as Error).message}`,
             },
           ],
@@ -406,16 +396,11 @@ export class TidalAgent extends BaseAgent {
       // range — that's honest "unavailable".
       const durationHours = Math.max(
         1,
-        Math.ceil(
-          (new Date(endDate).getTime() - new Date(startDate).getTime()) /
-            (1000 * 60 * 60),
-        ),
+        Math.ceil((new Date(endDate).getTime() - new Date(startDate).getTime()) / (1000 * 60 * 60)),
       );
       const currentsLat = latitude ?? predictions.station?.lat;
       const currentsLon = longitude ?? predictions.station?.lon;
-      let currents: Awaited<
-        ReturnType<NOAATidalService["getCurrentPredictionsNear"]>
-      > = [];
+      let currents: Awaited<ReturnType<NOAATidalService['getCurrentPredictionsNear']>> = [];
       if (currentsLat != null && currentsLon != null) {
         try {
           currents = await this.tidalService.getCurrentPredictionsNear(
@@ -429,20 +414,20 @@ export class TidalAgent extends BaseAgent {
           // tide predictions, but it is logged, never silently swallowed.
           this.logger.warn(
             { err: currentsError, currentsLat, currentsLon },
-            "Current predictions lookup failed; returning tides without currents",
+            'Current predictions lookup failed; returning tides without currents',
           );
         }
       } else {
         this.logger.info(
           { stationId: resolvedStationId },
-          "No coordinates available to resolve a current station; returning tides without currents",
+          'No coordinates available to resolve a current station; returning tides without currents',
         );
       }
 
       return {
         content: [
           {
-            type: "text",
+            type: 'text',
             text: this.formatTidalSummary(
               predictions,
               resolvedStationId,
@@ -451,7 +436,7 @@ export class TidalAgent extends BaseAgent {
             ),
           },
           {
-            type: "data",
+            type: 'data',
             data: {
               ...predictions,
               currents,
@@ -464,7 +449,7 @@ export class TidalAgent extends BaseAgent {
       return {
         content: [
           {
-            type: "text",
+            type: 'text',
             text: `Unable to retrieve tidal predictions: ${(error as Error).message}`,
           },
         ],
@@ -474,48 +459,57 @@ export class TidalAgent extends BaseAgent {
   }
 
   private async calculateTidalWindows(args: any): Promise<any> {
-    const { stationId, startDate, endDate, requiredDepth, bridgeClearance } =
-      args;
+    const { stationId, startDate, endDate, requiredDepth, bridgeClearance } = args;
 
     try {
       const duration =
-        (new Date(endDate).getTime() - new Date(startDate).getTime()) /
-        (1000 * 60 * 60);
+        (new Date(endDate).getTime() - new Date(startDate).getTime()) / (1000 * 60 * 60);
       // UNITS: NOAATidalService fetches predictions in `english` (feet) and
       // compares heights directly against these thresholds — so requiredDepth
       // (feet) and bridgeClearance (feet) must be passed in FEET. The previous
       // *0.3048 conversion compared a metres value against feet, approving
       // windows at ~1/3 of the required height — a grounding-critical error.
       //
-      // SAFETY MARGIN (CLAUDE.md): apply a 1.2x under-keel clearance factor so
-      // the minimum tide height carries the mandated 20% margin above the bare
-      // required depth.
+      // SAFETY MARGIN (CLAUDE.md): required water depth = vesselDraft * 1.2 (20% UKC).
+      // When chartedDepth is provided, minimum required tide = requiredWaterDepth - chartedDepth.
       const KEEL_CLEARANCE_FACTOR = 1.2;
+      const requiredWaterDepth = requiredDepth * KEEL_CLEARANCE_FACTOR;
+      const chartedDepthFt =
+        typeof (args as any).chartedDepth === 'number' &&
+        Number.isFinite((args as any).chartedDepth)
+          ? (args as any).chartedDepth
+          : 0;
+      const minTideHeight = requiredWaterDepth - chartedDepthFt;
+
+      // Bridge clearance: if airDraft and bridgeMhwClearance are supplied, compute max tide;
+      // otherwise preserve explicit bridgeClearance ceiling.
+      const airDraftFt = (args as any).airDraft;
+      const maxTideHeight =
+        bridgeClearance != null && typeof airDraftFt === 'number' && Number.isFinite(airDraftFt)
+          ? bridgeClearance - airDraftFt * 1.1
+          : bridgeClearance;
+
       const windows = await this.tidalService.calculateTidalWindows(
         stationId,
         new Date(startDate),
         duration,
         {
-          minTideHeight: requiredDepth * KEEL_CLEARANCE_FACTOR, // feet, +20% keel clearance
-          // Bridge clearance (feet): tide must not be so HIGH the vessel can't
-          // pass under the span. Only constrain when the caller asked for it.
-          ...(bridgeClearance != null
-            ? { maxTideHeight: bridgeClearance }
-            : {}),
+          minTideHeight,
+          ...(maxTideHeight != null ? { maxTideHeight } : {}),
         },
       );
 
       return {
         content: [
           {
-            type: "text",
+            type: 'text',
             text:
               windows.length > 0
                 ? `Found ${windows.length} safe navigation windows`
-                : "No safe navigation windows found for the specified requirements",
+                : 'No safe navigation windows found for the specified requirements',
           },
           {
-            type: "data",
+            type: 'data',
             data: windows,
           },
         ],
@@ -524,7 +518,7 @@ export class TidalAgent extends BaseAgent {
       return {
         content: [
           {
-            type: "text",
+            type: 'text',
             text: `Unable to calculate tidal windows: ${(error as Error).message}`,
           },
         ],
@@ -548,7 +542,7 @@ export class TidalAgent extends BaseAgent {
 
     if (!predictions) {
       warnings.push(
-        "⚠️ TIDAL DATA UNAVAILABLE - verify tidal conditions from official sources before departure",
+        '⚠️ TIDAL DATA UNAVAILABLE - verify tidal conditions from official sources before departure',
       );
       return warnings;
     }
@@ -556,9 +550,7 @@ export class TidalAgent extends BaseAgent {
     // Check if prediction time range covers requested range
     if (predictions.extremes && predictions.extremes.length > 0) {
       const predictionStart = new Date(predictions.extremes[0].time);
-      const predictionEnd = new Date(
-        predictions.extremes[predictions.extremes.length - 1].time,
-      );
+      const predictionEnd = new Date(predictions.extremes[predictions.extremes.length - 1].time);
 
       if (predictionStart > requestedStart) {
         warnings.push(
@@ -571,12 +563,13 @@ export class TidalAgent extends BaseAgent {
         );
       }
 
-      // Check for gaps >6 hours in predictions
+      // Check for genuine gaps (>14 hours — accommodates both semidiurnal ~6h12m
+      // and diurnal ~12h25m tidal regimes without false-positive alarm fatigue).
       for (let i = 1; i < predictions.extremes.length; i++) {
         const prev = new Date(predictions.extremes[i - 1].time);
         const curr = new Date(predictions.extremes[i].time);
         const gapHours = (curr.getTime() - prev.getTime()) / (1000 * 60 * 60);
-        if (gapHours > 6) {
+        if (gapHours > 14) {
           warnings.push(
             `⚠️ Gap of ${Math.round(gapHours)} hours in tidal predictions between ${prev.toISOString()} and ${curr.toISOString()}`,
           );
@@ -585,7 +578,7 @@ export class TidalAgent extends BaseAgent {
       }
     } else {
       warnings.push(
-        "⚠️ No tidal extremes data available - verify high/low tide times from official sources",
+        '⚠️ No tidal extremes data available - verify high/low tide times from official sources',
       );
     }
 
@@ -615,38 +608,32 @@ export class TidalAgent extends BaseAgent {
       const d = v instanceof Date ? v : new Date(v);
       return Number.isNaN(d.getTime()) ? null : d;
     };
-    const periodStart =
-      asDate(requestedStart) ?? asDate(extremes?.[0]?.time) ?? null;
-    const periodEnd =
-      asDate(requestedEnd) ??
-      asDate(extremes?.[extremes.length - 1]?.time) ??
-      null;
+    const periodStart = asDate(requestedStart) ?? asDate(extremes?.[0]?.time) ?? null;
+    const periodEnd = asDate(requestedEnd) ?? asDate(extremes?.[extremes.length - 1]?.time) ?? null;
 
     const lines = [`🌊 Tidal Predictions for Station ${stationId}`];
     if (periodStart && periodEnd) {
-      lines.push(
-        `Period: ${periodStart.toLocaleDateString()} - ${periodEnd.toLocaleDateString()}`,
-      );
+      lines.push(`Period: ${periodStart.toLocaleDateString()} - ${periodEnd.toLocaleDateString()}`);
     }
-    lines.push("");
+    lines.push('');
 
     if (extremes && extremes.length > 0) {
-      lines.push("**Tide Times:**");
+      lines.push('**Tide Times:**');
       extremes.slice(0, 8).forEach((extreme: any) => {
-        const icon = extreme.type === "high" ? "📈" : "📉";
+        const icon = extreme.type === 'high' ? '📈' : '📉';
         const t = asDate(extreme.time);
         lines.push(
-          `${icon} ${t ? t.toLocaleString() : "unknown time"}: ${extreme.height.toFixed(1)}ft (${extreme.type})`,
+          `${icon} ${t ? t.toLocaleString() : 'unknown time'}: ${extreme.height.toFixed(1)}ft (${extreme.type})`,
         );
       });
     }
 
     if (predictions.currentHeight !== undefined) {
-      lines.push("");
+      lines.push('');
       lines.push(`Current Height: ${predictions.currentHeight.toFixed(1)}ft`);
     }
 
-    return lines.join("\n");
+    return lines.join('\n');
   }
 
   /**
@@ -654,13 +641,13 @@ export class TidalAgent extends BaseAgent {
    */
   public async callTool(toolName: string, args: any): Promise<any> {
     switch (toolName) {
-      case "get_tidal_stations":
+      case 'get_tidal_stations':
         return await this.getTidalStations(args);
-      case "get_tides":
-      case "get_tide_predictions": // Alias for compatibility
+      case 'get_tides':
+      case 'get_tide_predictions': // Alias for compatibility
         return await this.getTides(args);
-      case "calculate_tidal_windows":
-      case "find_navigation_windows": // Alias for compatibility
+      case 'calculate_tidal_windows':
+      case 'find_navigation_windows': // Alias for compatibility
         return await this.calculateTidalWindows(args);
       default:
         throw new Error(`Unknown tool: ${toolName}`);

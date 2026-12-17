@@ -22,8 +22,16 @@ import { GeographicBounds } from '../types/safety';
 
 export interface NavigationWarning {
   id: string;
-  type: 'small_craft_advisory' | 'gale_warning' | 'storm_warning' | 'hurricane_warning' |
-        'hazardous_seas' | 'special_marine' | 'obstruction' | 'military_exercise' | 'other';
+  type:
+    | 'small_craft_advisory'
+    | 'gale_warning'
+    | 'storm_warning'
+    | 'hurricane_warning'
+    | 'hazardous_seas'
+    | 'special_marine'
+    | 'obstruction'
+    | 'military_exercise'
+    | 'other';
   title: string;
   description: string;
   area: string;
@@ -113,9 +121,11 @@ export class NOAANavigationWarningsService {
 
   constructor(cache: CacheManager, logger?: Logger) {
     this.cache = cache;
-    this.logger = logger || pino({
-      level: process.env.LOG_LEVEL || 'info',
-    });
+    this.logger =
+      logger ||
+      pino({
+        level: process.env.LOG_LEVEL || 'info',
+      });
 
     this.httpClient = axios.create({
       timeout: 15000,
@@ -130,8 +140,10 @@ export class NOAANavigationWarningsService {
       retries: 3,
       retryDelay: (retryCount) => retryCount * 1000,
       retryCondition: (error) => {
-        return axiosRetry.isNetworkOrIdempotentRequestError(error) ||
-               (error.response?.status || 0) >= 500;
+        return (
+          axiosRetry.isNetworkOrIdempotentRequestError(error) ||
+          (error.response?.status || 0) >= 500
+        );
       },
       onRetry: (retryCount, error) => {
         this.logger.warn({ retryCount, url: error.config?.url }, 'NWS Alerts API retry');
@@ -157,35 +169,41 @@ export class NOAANavigationWarningsService {
     try {
       const warnings = await this.fetchNWSMarineAlerts(bounds);
 
-      const response: NavigationWarningsResponse = {
+      const response: NavigationWarningsResponse & { degraded?: boolean } = {
         warnings,
         area: bounds,
         fetchedAt: new Date(),
         source: 'NOAA NWS',
         totalCount: warnings.length,
+        degraded: false,
       };
 
       // Cache the response
       await this.cache.set(cacheKey, response, this.CACHE_TTL_SECONDS);
 
-      this.logger.info({
-        bounds,
-        warningCount: warnings.length,
-      }, 'Navigation warnings fetched successfully');
+      this.logger.info(
+        {
+          bounds,
+          warningCount: warnings.length,
+        },
+        'Navigation warnings fetched successfully',
+      );
 
       return response;
-
     } catch (error) {
       this.logger.error({ error, bounds }, 'Failed to fetch navigation warnings');
 
-      // Return empty response rather than throwing - don't break safety checks
+      // Fail-honest degraded response — callers MUST check `degraded` and NEVER
+      // present totalCount: 0 as "verified zero navigation warnings".
       return {
         warnings: [],
         area: bounds,
         fetchedAt: new Date(),
         source: 'NOAA NWS (error)',
         totalCount: 0,
-      };
+        degraded: true,
+        error: error instanceof Error ? error.message : 'navigation_warnings_fetch_failed',
+      } as NavigationWarningsResponse;
     }
   }
 
@@ -223,8 +241,8 @@ export class NOAANavigationWarningsService {
             point: `${p.lat},${p.lon}`,
             status: 'actual',
           },
-        })
-      )
+        }),
+      ),
     );
 
     const byId = new Map<string, NavigationWarning>();
@@ -238,8 +256,8 @@ export class NOAANavigationWarningsService {
       anySuccess = true;
       const marineAlerts = outcome.value.data.features.filter((feature) =>
         this.MARINE_EVENTS.some((event) =>
-          feature.properties.event.toLowerCase().includes(event.toLowerCase())
-        )
+          feature.properties.event.toLowerCase().includes(event.toLowerCase()),
+        ),
       );
       for (const alert of marineAlerts) {
         const warning = this.convertNWSAlertToWarning(alert);
@@ -278,8 +296,8 @@ export class NOAANavigationWarningsService {
 
       const marineAlerts = response.data.features.filter((feature) =>
         this.MARINE_EVENTS.some((event) =>
-          feature.properties.event.toLowerCase().includes(event.toLowerCase())
-        )
+          feature.properties.event.toLowerCase().includes(event.toLowerCase()),
+        ),
       );
 
       const warnings = marineAlerts.map((alert) => this.convertNWSAlertToWarning(alert));
@@ -287,7 +305,6 @@ export class NOAANavigationWarningsService {
       await this.cache.set(cacheKey, warnings, this.CACHE_TTL_SECONDS);
 
       return warnings;
-
     } catch (error) {
       this.logger.error({ error }, 'Failed to fetch all marine warnings');
       return [];
@@ -317,15 +334,14 @@ export class NOAANavigationWarningsService {
       const warnings = response.data.features
         .filter((feature) =>
           this.MARINE_EVENTS.some((event) =>
-            feature.properties.event.toLowerCase().includes(event.toLowerCase())
-          )
+            feature.properties.event.toLowerCase().includes(event.toLowerCase()),
+          ),
         )
         .map((alert) => this.convertNWSAlertToWarning(alert));
 
       await this.cache.set(cacheKey, warnings, this.CACHE_TTL_SECONDS);
 
       return warnings;
-
     } catch (error) {
       this.logger.error({ error, zoneCode }, 'Failed to fetch warnings by zone');
       return [];
@@ -412,7 +428,9 @@ export class NOAANavigationWarningsService {
   /**
    * Extract geographic bounds from GeoJSON geometry
    */
-  private extractBoundsFromGeometry(geometry?: NWSAlertFeature['geometry']): GeographicBounds | undefined {
+  private extractBoundsFromGeometry(
+    geometry?: NWSAlertFeature['geometry'],
+  ): GeographicBounds | undefined {
     if (!geometry || !geometry.coordinates) {
       return undefined;
     }
@@ -458,7 +476,7 @@ export class NOAANavigationWarningsService {
    */
   warningAffectsRoute(
     warning: NavigationWarning,
-    waypoints: Array<{ latitude: number; longitude: number }>
+    waypoints: Array<{ latitude: number; longitude: number }>,
   ): boolean {
     if (!warning.bounds) {
       // No bounds data, assume it might affect the route if in same general area
@@ -485,9 +503,14 @@ export class NOAANavigationWarningsService {
    */
   filterBySeverity(
     warnings: NavigationWarning[],
-    minSeverity: NavigationWarning['severity']
+    minSeverity: NavigationWarning['severity'],
   ): NavigationWarning[] {
-    const severityOrder: NavigationWarning['severity'][] = ['minor', 'moderate', 'severe', 'extreme'];
+    const severityOrder: NavigationWarning['severity'][] = [
+      'minor',
+      'moderate',
+      'severe',
+      'extreme',
+    ];
     const minIndex = severityOrder.indexOf(minSeverity);
 
     return warnings.filter((w) => {
@@ -504,7 +527,7 @@ export class NOAANavigationWarningsService {
     return {
       ...cached,
       fetchedAt: new Date(cached.fetchedAt),
-      warnings: cached.warnings.map(warning => ({
+      warnings: cached.warnings.map((warning) => ({
         ...warning,
         issued: new Date(warning.issued),
         expires: warning.expires ? new Date(warning.expires) : undefined,

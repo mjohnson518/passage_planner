@@ -18,13 +18,10 @@
  *   planning on no data.
  */
 
-import { Logger } from "pino";
-import { CacheManager } from "./CacheManager";
-import {
-  NOAAWeatherService,
-  MarineWeatherForecast,
-} from "./NOAAWeatherService";
-import { OpenMeteoWeatherService } from "./OpenMeteoWeatherService";
+import { Logger } from 'pino';
+import { CacheManager } from './CacheManager';
+import { NOAAWeatherService, MarineWeatherForecast } from './NOAAWeatherService';
+import { OpenMeteoWeatherService } from './OpenMeteoWeatherService';
 
 /**
  * Rough bounding boxes for NOAA NWS marine forecast coverage. Inside these
@@ -33,13 +30,13 @@ import { OpenMeteoWeatherService } from "./OpenMeteoWeatherService";
  * any coord it cannot resolve, which we then handle as a fallback miss.
  */
 const NOAA_COVERAGE_BOXES = [
-  { name: "CONUS+coastal", minLat: 22, maxLat: 50, minLon: -130, maxLon: -64 },
-  { name: "Alaska", minLat: 51, maxLat: 72, minLon: -180, maxLon: -130 },
-  { name: "Hawaii", minLat: 18, maxLat: 23, minLon: -161, maxLon: -154 },
-  { name: "PuertoRico+VI", minLat: 17, maxLat: 19, minLon: -68, maxLon: -64 },
-  { name: "Guam+CNMI", minLat: 12, maxLat: 22, minLon: 144, maxLon: 146 },
+  { name: 'CONUS+coastal', minLat: 22, maxLat: 50, minLon: -130, maxLon: -64 },
+  { name: 'Alaska', minLat: 51, maxLat: 72, minLon: -180, maxLon: -130 },
+  { name: 'Hawaii', minLat: 18, maxLat: 23, minLon: -161, maxLon: -154 },
+  { name: 'PuertoRico+VI', minLat: 17, maxLat: 19, minLon: -68, maxLon: -64 },
+  { name: 'Guam+CNMI', minLat: 12, maxLat: 22, minLon: 144, maxLon: 146 },
   {
-    name: "AmericanSamoa",
+    name: 'AmericanSamoa',
     minLat: -16,
     maxLat: -10,
     minLon: -171,
@@ -85,36 +82,38 @@ export class GlobalWeatherService {
 
     if (inNOAA) {
       try {
-        const noaaForecast = await this.noaa.getMarineForecast(
-          latitude,
-          longitude,
-          days,
-        );
-        return this.annotate(noaaForecast, "NOAA");
+        const noaaForecast = await this.noaa.getMarineForecast(latitude, longitude, days);
+        // Backfill real future wave forecasts from Open-Meteo Marine whenever
+        // NOAA NWS has no future wave forecast (past NDBC buoy readings live in
+        // observedWaveHeight so they never masquerade as future forecasts).
+        if (!noaaForecast.waveHeight || noaaForecast.waveHeight.length === 0) {
+          try {
+            const omMarine = await this.openMeteo.getMarineForecast(latitude, longitude, days);
+            if (omMarine.waveHeight && omMarine.waveHeight.length > 0) {
+              noaaForecast.waveHeight = omMarine.waveHeight;
+            }
+          } catch (waveErr) {
+            this.logger.warn(
+              { err: waveErr, latitude, longitude },
+              'Open-Meteo future wave forecast backfill failed inside NOAA coverage',
+            );
+          }
+        }
+        return this.annotate(noaaForecast, 'NOAA');
       } catch (err) {
         this.logger.warn(
           { err, latitude, longitude },
-          "NOAA forecast failed inside coverage; falling back to Open-Meteo",
+          'NOAA forecast failed inside coverage; falling back to Open-Meteo',
         );
         // fall through to Open-Meteo
       }
     }
 
     try {
-      const omForecast = await this.openMeteo.getMarineForecast(
-        latitude,
-        longitude,
-        days,
-      );
-      return this.annotate(
-        omForecast,
-        inNOAA ? "OpenMeteo (NOAA fallback)" : "OpenMeteo",
-      );
+      const omForecast = await this.openMeteo.getMarineForecast(latitude, longitude, days);
+      return this.annotate(omForecast, inNOAA ? 'OpenMeteo (NOAA fallback)' : 'OpenMeteo');
     } catch (err) {
-      this.logger.error(
-        { err, latitude, longitude, inNOAA },
-        "Both NOAA and Open-Meteo failed",
-      );
+      this.logger.error({ err, latitude, longitude, inNOAA }, 'Both NOAA and Open-Meteo failed');
       throw new Error(
         `Unable to retrieve marine forecast for ${latitude.toFixed(2)},${longitude.toFixed(2)} ` +
           `from any provider. Check connectivity and retry; do not depart without forecast.`,
@@ -142,10 +141,7 @@ export class GlobalWeatherService {
     });
   }
 
-  private annotate(
-    forecast: MarineWeatherForecast,
-    provider: string,
-  ): MarineWeatherForecast {
+  private annotate(forecast: MarineWeatherForecast, provider: string): MarineWeatherForecast {
     const existing = forecast.dataWarnings ?? [];
     return {
       ...forecast,

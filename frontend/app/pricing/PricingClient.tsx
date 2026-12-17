@@ -1,18 +1,20 @@
-"use client";
+'use client';
 
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { useRouter } from "next/navigation";
-import { useAuth } from "@/contexts/AuthContext";
-import { PLANS } from "@/lib/plans";
-import { Header } from "../components/layout/Header";
-import { FoundingMemberBanner } from "./_components/FoundingMemberBanner";
-import { PricingCard } from "./_components/PricingCard";
-import { PricingHero } from "./_components/PricingHero";
-import { TopUpSection } from "./_components/TopUpSection";
-import { PricingFaqSection } from "./_components/PricingFaqSection";
-import { EnterpriseCta } from "./_components/EnterpriseCta";
-import { PricingFooter } from "./_components/PricingFooter";
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { useRouter } from 'next/navigation';
+import { useAuth } from '@/contexts/AuthContext';
+import { PLANS } from '@/lib/plans';
+import { authedFetch } from '../lib/apiClient';
+import { toast } from 'sonner';
+import { Header } from '../components/layout/Header';
+import { FoundingMemberBanner } from './_components/FoundingMemberBanner';
+import { PricingCard } from './_components/PricingCard';
+import { PricingHero } from './_components/PricingHero';
+import { TopUpSection } from './_components/TopUpSection';
+import { PricingFaqSection } from './_components/PricingFaqSection';
+import { EnterpriseCta } from './_components/EnterpriseCta';
+import { PricingFooter } from './_components/PricingFooter';
 
 // Annual savings percentage derived from PLANS (not hardcoded)
 const ANNUAL_SAVE_PERCENT = Math.round(
@@ -22,10 +24,11 @@ const ANNUAL_SAVE_PERCENT = Math.round(
 );
 
 const TIER_DESCRIPTIONS: Record<string, string> = {
-  free: "Perfect for casual sailors planning occasional trips",
-  premium: "For serious cruisers who need advanced planning tools",
-  pro: "For professionals managing multiple vessels",
-  enterprise: "Custom solutions for marinas and large fleets",
+  free: 'Essential coastal passage planning with fail-closed safety — add Voyage Pass credits anytime for big trips',
+  premium:
+    'For active coastal & offshore cruisers wanting the full 5-agent AI Watch Officer, weather routing & offline packets',
+  pro: 'For delivery skippers, charter bases & fleets (includes 3 vessels + 5 crew seats; +$19/extra vessel/mo)',
+  enterprise: 'Custom solutions for large charter fleets, marinas & insurers',
 };
 
 // Capitalize the shared support-tier value ("community" -> "Community support")
@@ -36,48 +39,44 @@ const supportLabel = (tier: keyof typeof PLANS) => {
 
 const TIER_FEATURE_LABELS: Record<string, string[]> = {
   free: [
-    `${PLANS.free.limits.passagesPerMonth} passages per month`,
-    `${PLANS.free.limits.forecastDays}-day weather forecast`,
-    "Basic route planning",
-    "Tide predictions",
-    supportLabel("free"),
-    "Mobile web access",
+    `${PLANS.free.limits.passagesPerMonth} coastal passages per month (up to 150 nm)`,
+    `${PLANS.free.limits.forecastDays}-day weather forecast & fail-closed safety kernel`,
+    'Water-only land-avoidance routing',
+    'Basic GPX export (with safety disclaimer)',
+    '1 vessel profile · Buy Voyage Pass credits anytime ($15 / 3 voyages)',
+    supportLabel('free'),
   ],
   premium: [
-    "Unlimited passages",
-    `${PLANS.premium.limits.forecastDays}-day weather forecast`,
-    "All AI agents access",
-    "GPX/KML/PDF export",
-    "Weather routing",
-    "Offline passage plans (PWA)",
-    supportLabel("premium"),
-    "Install as mobile app (PWA)",
+    'Unlimited passages + full 5-agent OpenRouter AI Watch Officer',
+    `${PLANS.premium.limits.forecastDays}-day multi-model weather (ECMWF/GFS/ICON) & polar routing`,
+    'Adversarial Safety Officer & conversational Co-Pilot',
+    'Chartplotter GPX / RTZ / KML & Float Plan PDF export',
+    'Offline Cockpit Packets (PWA) + 3 vessel profiles',
+    '7-day free trial (1 per account) · Save 35% annually ($149/yr)',
+    supportLabel('premium'),
   ],
   pro: [
-    "Everything in Premium",
-    `API access (${PLANS.pro.limits.apiCallsPerDay} calls/day)`,
-    "Fleet management",
-    "Crew certification tracking",
-    "Sat-comm position reporting (InReach / Iridium / YB)",
-    `${PLANS.pro.limits.forecastDays}-day weather forecast`,
-    supportLabel("pro"),
-    "Vessel maintenance tracking",
-    "Logbook PDF export",
+    'Everything in Offshore Cruiser',
+    '3 vessels + 5 fleet crew seats included (+$19/extra vessel/mo)',
+    'Multi-vessel fleet command & crew STCW/USCG cert tracking',
+    'Sat-comm position tracking (inReach / Iridium / YB) & overdue escalation',
+    `Governed REST API (${PLANS.pro.limits.apiCallsPerDay} calls/day)`,
+    'Branded client Passage Briefing & Logbook PDFs',
+    supportLabel('pro'),
   ],
 };
 
 const TIER_NOT_INCLUDED: Record<string, string[]> = {
   free: [
-    "GPX/KML export",
-    "Advanced weather routing",
-    "API access",
-    "Priority support",
+    'Multi-model weather & polar routing (unlockable per voyage with Credits)',
+    'Offline cockpit packets & RTZ/PDF export',
+    'Fleet management & sat-comm tracking',
+    'REST API access',
   ],
   premium: [
-    "API access",
-    "Fleet management",
-    "Crew certification tracking",
-    "Sat-comm position reporting",
+    'Multi-vessel fleet management & crew cert tracking',
+    'Sat-comm position ingestion',
+    'Governed REST API access',
   ],
   pro: [],
 };
@@ -89,9 +88,9 @@ export default function PricingClient() {
   const { push } = useRouter();
 
   const { data: foundingData, isError: foundingError } = useQuery({
-    queryKey: ["founding-member", "spots-remaining"],
+    queryKey: ['founding-member', 'spots-remaining'],
     queryFn: async () => {
-      const r = await fetch("/api/founding-member/spots-remaining");
+      const r = await fetch('/api/founding-member/spots-remaining');
       const d = await r.json();
       return { remaining: (d.remaining ?? 0) as number };
     },
@@ -101,43 +100,31 @@ export default function PricingClient() {
   const foundingSpots: number | null =
     foundingData != null ? foundingData.remaining : foundingError ? 0 : null;
 
-  const handleSubscribe = async (
-    tier: string,
-    period: "monthly" | "annual",
-    founding = false,
-  ) => {
+  const handleSubscribe = async (tier: string, period: 'monthly' | 'annual', founding = false) => {
     if (!user) {
-      push("/signup");
+      push('/signup');
       return;
     }
-    if (tier === "free") {
-      push("/dashboard");
+    if (tier === 'free') {
+      push('/dashboard');
       return;
     }
 
     setLoading(tier);
     try {
-      const response = await fetch(
-        "/api/subscription/create-checkout-session",
-        {
-          method: "POST",
-          credentials: "include",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tier, period, founding }),
-        },
-      );
+      const response = await authedFetch('/api/subscription/create-checkout-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tier, period, founding }),
+      });
 
       if (!response.ok) {
         const errorData = await response.json();
 
-        if (
-          response.status === 409 &&
-          errorData.action === "open_customer_portal"
-        ) {
-          const portalRes = await fetch("/api/stripe/customer-portal", {
-            method: "POST",
-            credentials: "include",
-            headers: { "Content-Type": "application/json" },
+        if (response.status === 409 && errorData.action === 'open_customer_portal') {
+          const portalRes = await authedFetch('/api/subscription/customer-portal', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               returnUrl: `${window.location.origin}/account`,
             }),
@@ -150,57 +137,46 @@ export default function PricingClient() {
         }
 
         throw new Error(
-          errorData.message ||
-            errorData.error ||
-            "Failed to create checkout session",
+          errorData.message || errorData.error || 'Failed to create checkout session',
         );
       }
 
       const { sessionUrl } = await response.json();
-      if (!sessionUrl) throw new Error("No checkout URL received");
+      if (!sessionUrl) throw new Error('No checkout URL received');
       window.location.href = sessionUrl;
     } catch (error) {
-      alert(
-        error instanceof Error
-          ? error.message
-          : "Failed to start checkout process",
-      );
+      toast.error(error instanceof Error ? error.message : 'Failed to start checkout process');
     } finally {
       setLoading(null);
     }
   };
 
-  const handleTopUp = async (pack: "small" | "large") => {
+  const handleTopUp = async (pack: 'small' | 'large') => {
     if (!user) {
-      push("/signup");
+      push('/signup?plan=credits');
       return;
     }
     setLoading(`topup_${pack}`);
     try {
-      const response = await fetch("/api/subscription/purchase-top-up", {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
+      const response = await authedFetch('/api/subscription/purchase-top-up', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pack }),
       });
       if (!response.ok) {
         const err = await response.json();
-        throw new Error(err.error || "Failed to start top-up checkout");
+        throw new Error(err.error || 'Failed to start Voyage Pass checkout');
       }
       const { sessionUrl } = await response.json();
       window.location.href = sessionUrl;
     } catch (error) {
-      alert(
-        error instanceof Error
-          ? error.message
-          : "Failed to start checkout process",
-      );
+      toast.error(error instanceof Error ? error.message : 'Failed to start checkout process');
     } finally {
       setLoading(null);
     }
   };
 
-  const displayTiers = ["free", "premium", "pro"] as const;
+  const displayTiers = ['free', 'premium', 'pro'] as const;
 
   return (
     <>
@@ -210,7 +186,7 @@ export default function PricingClient() {
       {foundingSpots !== null && foundingSpots > 0 && (
         <FoundingMemberBanner
           foundingSpots={foundingSpots}
-          onClaim={() => handleSubscribe("premium", "annual", true)}
+          onClaim={() => handleSubscribe('premium', 'annual', true)}
         />
       )}
 
@@ -242,8 +218,8 @@ export default function PricingClient() {
         </div>
       </section>
 
-      {/* Top-Up Passage Packs (authenticated paid users) */}
-      {user && <TopUpSection loading={loading} onTopUp={handleTopUp} />}
+      {/* Voyage Pass Pay-As-You-Go Credits — built for seasonal & Harbor sailors */}
+      <TopUpSection loading={loading} onTopUp={handleTopUp} />
 
       {/* FAQ Section */}
       <PricingFaqSection />

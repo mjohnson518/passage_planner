@@ -1,6 +1,6 @@
 # Orchestrator — multi-stage build from monorepo root
 # Stage 1: builder (installs devDeps + compiles TypeScript)
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 
@@ -27,13 +27,18 @@ COPY shared/ ./shared/
 COPY orchestrator/ ./orchestrator/
 COPY agents/ ./agents/
 
+# Fail build if critical maritime nav-grid artifact is missing
+RUN test -s /app/agents/route/src/data/nav-grid-v1.bin && test -s /app/agents/route/src/data/nav-grid-v1.meta.json
+
 # Build shared first, then orchestrator
 RUN npm run build:shared && npm run build --workspace=@passage-planner/orchestrator
 
-# ── Stage 2: runner (production-only) ──────────────────────────────────────
-FROM node:20-alpine AS runner
+# ── Stage 2: runner (production-only, non-root) ─────────────────────────────
+FROM node:22-alpine AS runner
 
 ENV NODE_ENV=production
+
+RUN addgroup --system --gid 1001 nodejs && adduser --system --uid 1001 helmwise
 
 WORKDIR /app
 
@@ -49,15 +54,18 @@ COPY agents/safety/package*.json ./agents/safety/
 COPY agents/port/package*.json ./agents/port/
 COPY frontend/package*.json ./frontend/
 
-# Install production dependencies only. --ignore-scripts skips the root
-# `prepare: husky` script, which would otherwise fail (husky is a devDep and
-# is not installed with --omit=dev).
+# Install production dependencies only. --ignore-scripts skips husky prepare.
 RUN npm ci --omit=dev --ignore-scripts
 
-# Copy compiled output from builder stage
-COPY --from=builder /app/shared/dist ./shared/dist
-COPY --from=builder /app/orchestrator/dist ./orchestrator/dist
-COPY --from=builder /app/agents ./agents
+# Copy compiled output and verified nav-grid artifact from builder stage
+COPY --from=builder --chown=helmwise:nodejs /app/shared/dist ./shared/dist
+COPY --from=builder --chown=helmwise:nodejs /app/orchestrator/dist ./orchestrator/dist
+COPY --from=builder --chown=helmwise:nodejs /app/agents ./agents
+
+# Verify maritime nav-grid exists in final runner image
+RUN test -s /app/agents/route/src/data/nav-grid-v1.bin && test -s /app/agents/route/src/data/nav-grid-v1.meta.json
+
+USER helmwise
 
 EXPOSE 8080
 

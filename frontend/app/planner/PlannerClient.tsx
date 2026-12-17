@@ -1,15 +1,16 @@
-"use client";
+'use client';
 
-import RequireAuth from "../components/auth/RequireAuth";
-import { Header } from "../components/layout/Header";
-import { DepartureCandidatesInput } from "../components/planner/DepartureCandidatesInput";
-import { PlannerHeader } from "./_components/PlannerHeader";
-import { AgentStatusCard } from "./_components/AgentStatusCard";
-import { PlannerResults } from "./_components/PlannerResults";
-import { PlanningOptionsToggles } from "./_components/PlanningOptionsToggles";
-import { PlannerActions } from "./_components/PlannerActions";
-import { PlannerFormTabs } from "./_components/PlannerFormTabs";
-import { usePlannerState } from "./_components/usePlannerState";
+import RequireAuth from '../components/auth/RequireAuth';
+import { Header } from '../components/layout/Header';
+import { DepartureCandidatesInput } from '../components/planner/DepartureCandidatesInput';
+import { PlannerHeader } from './_components/PlannerHeader';
+import { AgentStatusCard } from './_components/AgentStatusCard';
+import { PlannerResults } from './_components/PlannerResults';
+import { PlanningOptionsToggles } from './_components/PlanningOptionsToggles';
+import { PlannerActions } from './_components/PlannerActions';
+import { PlannerFormTabs } from './_components/PlannerFormTabs';
+import { WatchOfficerPromptBar } from './_components/WatchOfficerPromptBar';
+import { usePlannerState } from './_components/usePlannerState';
 
 function PlannerPageInner() {
   const planner = usePlannerState();
@@ -17,15 +18,15 @@ function PlannerPageInner() {
   return (
     <>
       <Header />
-      <div className="container mx-auto px-4 py-6 max-w-4xl">
+      <div className="container mx-auto px-4 pt-6 pb-28 sm:pb-16 max-w-5xl">
         <PlannerHeader />
+
+        {/* AI-first Watch Officer natural-language prompt bar */}
+        <WatchOfficerPromptBar setFormData={planner.setFormData} />
 
         {/* Agent Status Display */}
         {planner.loading && (
-          <AgentStatusCard
-            connected={planner.connected}
-            agentStatuses={planner.agentStatuses}
-          />
+          <AgentStatusCard connected={planner.connected} agentStatuses={planner.agentStatuses} />
         )}
 
         {planner.passagePlan && (
@@ -85,9 +86,7 @@ function PlannerPageInner() {
         {/* Action buttons - Fixed on mobile */}
         <PlannerActions
           loading={planner.loading}
-          canSubmit={
-            !!planner.formData.departure && !!planner.formData.destination
-          }
+          canSubmit={!!planner.formData.departure && !!planner.formData.destination}
           onCancel={() => planner.back()}
           onSubmit={planner.handleSubmit}
         />

@@ -1,31 +1,34 @@
 /**
- * OAuth Callback Handler
- * Handles authentication callbacks from OAuth providers (Google, GitHub)
- *
- * Uses @supabase/ssr (replaces deprecated @supabase/auth-helpers-nextjs)
+ * Unified Supabase SSR Auth Callback Handler
+ * Handles OAuth (Google, Apple), Magic Links, Email Verification, and Password
+ * Recovery PKCE code exchange using @supabase/ssr cookie sessions.
  */
+import { createServerClient } from '@supabase/ssr';
+import { cookies } from 'next/headers';
+import { NextRequest, NextResponse } from 'next/server';
+import { serverLogger } from '../../lib/server-logger';
 
-import { createServerClient } from "@supabase/ssr";
-import { cookies } from "next/headers";
-import { NextRequest, NextResponse } from "next/server";
-import { serverLogger } from "../../lib/server-logger";
+export const runtime = 'edge';
 
-// CRITICAL: Cloudflare Pages requires Edge Runtime for dynamic routes
-export const runtime = "edge";
+function sanitizeNextPath(raw: string | null): string {
+  if (!raw) return '/planner';
+  // Allow only relative same-origin paths (prevent open redirects like //evil.com)
+  if (raw.startsWith('/') && !raw.startsWith('//') && !raw.startsWith('/\\')) {
+    return raw;
+  }
+  return '/planner';
+}
 
-// OAuth providers redirect here via GET with a one-time PKCE `code`; the PKCE
-// code_verifier cookie mitigates CSRF. A GET handler is mandatory for the
-// Supabase SSR auth flow — POST is not an option.
 // oxlint-disable-next-line react-doctor/nextjs-no-side-effect-in-get-handler
 export async function GET(request: NextRequest) {
   const requestUrl = new URL(request.url);
-  const code = requestUrl.searchParams.get("code");
-  const error = requestUrl.searchParams.get("error");
-  const error_description = requestUrl.searchParams.get("error_description");
+  const code = requestUrl.searchParams.get('code');
+  const nextPath = sanitizeNextPath(requestUrl.searchParams.get('next'));
+  const error = requestUrl.searchParams.get('error');
+  const error_description = requestUrl.searchParams.get('error_description');
 
-  // Handle OAuth errors
   if (error) {
-    serverLogger.error("OAuth callback error", { error, error_description });
+    serverLogger.error('Auth callback error', { error, error_description });
     return NextResponse.redirect(
       `${requestUrl.origin}/login?error=${encodeURIComponent(error_description || error)}`,
     );
@@ -51,12 +54,10 @@ export async function GET(request: NextRequest) {
         },
       );
 
-      // Exchange code for session
-      const { error: sessionError } =
-        await supabase.auth.exchangeCodeForSession(code);
+      const { error: sessionError } = await supabase.auth.exchangeCodeForSession(code);
 
       if (sessionError) {
-        serverLogger.error("Session exchange error", {
+        serverLogger.error('Session exchange error', {
           error: sessionError.message,
         });
         return NextResponse.redirect(
@@ -64,16 +65,14 @@ export async function GET(request: NextRequest) {
         );
       }
 
-      // Successful authentication - redirect to dashboard
-      return NextResponse.redirect(`${requestUrl.origin}/dashboard`);
-    } catch (error: any) {
-      serverLogger.error("Auth callback error", { error: String(error) });
+      return NextResponse.redirect(`${requestUrl.origin}${nextPath}`);
+    } catch (err: any) {
+      serverLogger.error('Auth callback exception', { error: String(err) });
       return NextResponse.redirect(
-        `${requestUrl.origin}/login?error=${encodeURIComponent("Authentication failed. Please try again.")}`,
+        `${requestUrl.origin}/login?error=${encodeURIComponent('Authentication failed. Please try again.')}`,
       );
     }
   }
 
-  // No code or error, redirect to login
   return NextResponse.redirect(`${requestUrl.origin}/login`);
 }

@@ -1,17 +1,14 @@
-import { Logger } from "pino";
-import { CacheManager } from "./CacheManager";
-import { NOAAAPIClient } from "./noaa-api-client";
-import { CircuitBreakerFactory } from "./resilience/circuit-breaker";
-import CircuitBreaker from "opossum";
-import { NDBCBuoyService } from "./NDBCBuoyService";
+import { Logger } from 'pino';
+import { CacheManager } from './CacheManager';
+import { NOAAAPIClient } from './noaa-api-client';
+import { CircuitBreakerFactory } from './resilience/circuit-breaker';
+import CircuitBreaker from 'opossum';
+import { NDBCBuoyService } from './NDBCBuoyService';
 import {
   NOAAForecastResponseSchema,
   NOAAAlertsResponseSchema,
-} from "../types/weather/api-response-schemas";
-import {
-  WEATHER_CACHE_TTL_S,
-  FALLBACK_CACHE_TTL_S,
-} from "../constants/safety-thresholds";
+} from '../types/weather/api-response-schemas';
+import { WEATHER_CACHE_TTL_S, FALLBACK_CACHE_TTL_S } from '../constants/safety-thresholds';
 
 export interface MarineWeatherForecast {
   location: {
@@ -23,7 +20,10 @@ export interface MarineWeatherForecast {
   fetchedAt?: Date; // When WE retrieved this forecast — the value the 1h freshness gate must use
   periods: WeatherPeriod[];
   warnings: WeatherWarning[];
+  /** Future wave forecasts ONLY — never populated with past buoy observations. */
   waveHeight: WaveData[];
+  /** Historical/real-time NDBC buoy wave observations (separate from forecasts). */
+  observedWaveHeight?: WaveData[];
   windData: WindData[];
   visibility: VisibilityData[];
   dataWarnings?: string[]; // Non-fatal data quality warnings (e.g., wave data unavailable)
@@ -39,9 +39,7 @@ export interface MarineWeatherForecast {
  * by restoring real Dates on every cache boundary crossing. Also deep-copies the
  * arrays so callers may safely append dataWarnings without mutating the cache.
  */
-export function rehydrateMarineForecast(
-  f: MarineWeatherForecast,
-): MarineWeatherForecast {
+export function rehydrateMarineForecast(f: MarineWeatherForecast): MarineWeatherForecast {
   return {
     ...f,
     issuedAt: new Date(f.issuedAt),
@@ -60,6 +58,12 @@ export function rehydrateMarineForecast(
       ...w,
       time: new Date(w.time),
     })),
+    observedWaveHeight: f.observedWaveHeight
+      ? f.observedWaveHeight.map((w) => ({
+          ...w,
+          time: new Date(w.time),
+        }))
+      : undefined,
     windData: (f.windData || []).map((w) => ({ ...w, time: new Date(w.time) })),
     visibility: (f.visibility || []).map((v) => ({
       ...v,
@@ -73,7 +77,7 @@ export interface WeatherPeriod {
   startTime: Date;
   endTime: Date;
   temperature: number;
-  temperatureUnit: "F" | "C";
+  temperatureUnit: 'F' | 'C';
   windSpeed: string;
   windDirection: string;
   shortForecast: string;
@@ -84,8 +88,8 @@ export interface WeatherPeriod {
 
 export interface WeatherWarning {
   id: string;
-  type: "storm" | "gale" | "hurricane" | "fog" | "thunderstorm" | "small_craft";
-  severity: "extreme" | "severe" | "moderate" | "minor";
+  type: 'storm' | 'gale' | 'hurricane' | 'fog' | 'thunderstorm' | 'small_craft';
+  severity: 'extreme' | 'severe' | 'moderate' | 'minor';
   headline: string;
   description: string;
   instruction?: string;
@@ -137,7 +141,7 @@ export class NOAAWeatherService {
 
     // Initialize circuit breakers for NOAA API calls
     this.gridPointBreaker = CircuitBreakerFactory.create(
-      "noaa-gridpoint",
+      'noaa-gridpoint',
       this.noaaClient.getGridPoint.bind(this.noaaClient),
       {
         timeout: 30000,
@@ -147,7 +151,7 @@ export class NOAAWeatherService {
     );
 
     this.forecastBreaker = CircuitBreakerFactory.create(
-      "noaa-forecast",
+      'noaa-forecast',
       this.noaaClient.getWeatherForecast.bind(this.noaaClient),
       {
         timeout: 30000,
@@ -169,8 +173,7 @@ export class NOAAWeatherService {
     const cacheKey = `weather:forecast:${latitude.toFixed(4)},${longitude.toFixed(4)}:${days}`;
 
     // Check cache first with metadata (3 hour TTL for weather)
-    const cachedData =
-      await this.cache.getWithMetadata<MarineWeatherForecast>(cacheKey);
+    const cachedData = await this.cache.getWithMetadata<MarineWeatherForecast>(cacheKey);
     if (cachedData && cachedData.value) {
       this.logger.debug(
         {
@@ -179,7 +182,7 @@ export class NOAAWeatherService {
           age: cachedData.age,
           ttl: cachedData.ttl,
         },
-        "Returning cached marine forecast",
+        'Returning cached marine forecast',
       );
       // SAFETY: rehydrate Date fields — cache read returned JSON-parsed strings.
       return rehydrateMarineForecast(cachedData.value);
@@ -200,19 +203,17 @@ export class NOAAWeatherService {
         // reject it if it is too stale.
         this.logger.warn(
           { error: error?.message },
-          "Forecast fetch failed, checking fallback cache",
+          'Forecast fetch failed, checking fallback cache',
         );
         const fallbackCache = await this.cache.get<MarineWeatherForecast>(
           `weather:forecast:fallback:${latitude.toFixed(4)},${longitude.toFixed(4)}`,
         );
         if (fallbackCache) {
-          this.logger.info(
-            "Using fallback cached forecast data (stale — live NOAA unavailable)",
-          );
+          this.logger.info('Using fallback cached forecast data (stale — live NOAA unavailable)');
           const rehydrated = rehydrateMarineForecast(fallbackCache);
           rehydrated.dataWarnings = [
             ...(rehydrated.dataWarnings || []),
-            "Live NOAA forecast unavailable — using last cached forecast, which may be stale. Verify conditions independently before departure.",
+            'Live NOAA forecast unavailable — using last cached forecast, which may be stale. Verify conditions independently before departure.',
           ];
           return rehydrated;
         }
@@ -229,7 +230,7 @@ export class NOAAWeatherService {
         alerts = [];
         this.logger.warn(
           { error: alertsError, latitude, longitude },
-          "Active alerts fetch failed — surfacing degradation",
+          'Active alerts fetch failed — surfacing degradation',
         );
       }
 
@@ -243,10 +244,10 @@ export class NOAAWeatherService {
             issues: forecastParse.error.issues,
             responseKeys: forecast ? Object.keys(forecast) : [],
           },
-          "NOAA forecast response failed schema validation — rejecting malformed data",
+          'NOAA forecast response failed schema validation — rejecting malformed data',
         );
         throw new Error(
-          "NOAA forecast response has unexpected shape — cannot safely parse for navigation",
+          'NOAA forecast response has unexpected shape — cannot safely parse for navigation',
         );
       }
       const validatedForecast = forecastParse.data;
@@ -258,13 +259,18 @@ export class NOAAWeatherService {
           {
             issues: alertsParse.error.issues,
           },
-          "NOAA alerts response failed schema validation — using empty alerts",
+          'NOAA alerts response failed schema validation — using empty alerts',
         );
       }
       const validatedAlerts = alertsParse.success ? alertsParse.data : [];
 
-      // Fetch wave data from NDBC buoys
-      const { waveData, waveDataWarning } = await this.getWaveDataForLocation(
+      // Fetch historical/real-time wave observations from NDBC buoys.
+      // SAFETY: NDBC buoy readings are PAST observations (last 24h), NEVER future
+      // wave forecasts. Store them in `observedWaveHeight` and keep `waveHeight`
+      // strictly for future forecasts (so GlobalWeatherService can backfill future
+      // wave forecasts from Open-Meteo Marine without past buoy data masquerading
+      // as future calm seas).
+      const { waveData: observedWaveData, waveDataWarning } = await this.getWaveDataForLocation(
         latitude,
         longitude,
       );
@@ -273,9 +279,11 @@ export class NOAAWeatherService {
       if (waveDataWarning) dataWarnings.push(waveDataWarning);
       if (alertsFetchFailed) {
         dataWarnings.push(
-          "Active weather alerts could not be retrieved — an empty warning list does NOT confirm calm conditions. Check official NWS/marine broadcasts before departure.",
+          'Active weather alerts could not be retrieved — an empty warning list does NOT confirm calm conditions. Check official NWS/marine broadcasts before departure.',
         );
       }
+
+      const slicedPeriods = validatedForecast.periods.slice(0, days * 2 + 1);
 
       // Transform NOAA format to our internal format
       const marineForecast: MarineWeatherForecast = {
@@ -286,55 +294,41 @@ export class NOAAWeatherService {
         },
         issuedAt: new Date(validatedForecast.generatedAt),
         fetchedAt: new Date(), // freshness gate uses THIS, not model generatedAt
-        // HORIZON: NWS periods are half-days, so `days` requires days*2 periods —
-        // plus 1 because the FIRST period is usually a partial remainder of today
-        // ("This Afternoon"/"Tonight"), which would otherwise shave up to half a
-        // day off the requested coverage (unsafe direction for an arrival-day
-        // forecast). NWS publishes only ~14 periods (~7 days), so requests for
-        // more self-cap at the full published horizon; days>7 callers get NOAA's
-        // maximum, and GlobalWeatherService/Open-Meteo covers longer horizons.
-        periods: validatedForecast.periods
-          .slice(0, days * 2 + 1)
-          .map((period) => ({
-            startTime: new Date(period.startTime),
-            endTime: new Date(period.endTime),
-            temperature: period.temperature,
-            temperatureUnit: period.temperatureUnit as "F" | "C",
-            windSpeed: period.windSpeed,
-            windDirection: period.windDirection,
-            shortForecast: period.shortForecast,
-            detailedForecast: period.detailedForecast,
-            precipitationChance:
-              period.probabilityOfPrecipitation?.value ?? null,
-            isDaytime: period.isDaytime,
-          })),
+        periods: slicedPeriods.map((period) => ({
+          startTime: new Date(period.startTime),
+          endTime: new Date(period.endTime),
+          temperature: period.temperature,
+          temperatureUnit: period.temperatureUnit as 'F' | 'C',
+          windSpeed: period.windSpeed,
+          windDirection: period.windDirection,
+          shortForecast: period.shortForecast,
+          detailedForecast: period.detailedForecast,
+          precipitationChance: period.probabilityOfPrecipitation?.value ?? null,
+          isDaytime: period.isDaytime,
+        })),
         warnings: validatedAlerts.map((alert) => ({
           id: alert.id,
           type: this.mapWarningType(alert.event),
-          severity: alert.severity.toLowerCase() as
-            | "extreme"
-            | "severe"
-            | "moderate"
-            | "minor",
+          severity: alert.severity.toLowerCase() as 'extreme' | 'severe' | 'moderate' | 'minor',
           headline: alert.headline,
           description: alert.description,
           instruction: alert.instruction ?? undefined, // normalize null → undefined
           onset: new Date(alert.onset),
           expires: new Date(alert.expires),
-          areas: alert.areaDesc.split("; "),
+          areas: alert.areaDesc.split('; '),
         })),
-        waveHeight: waveData,
-        windData: this.extractWindData(validatedForecast.periods),
-        visibility: this.extractVisibilityData(validatedForecast.periods), // Parse from forecast text
+        // Leave future waveHeight empty on raw NOAA NWS gridpoint path (buoys are
+        // stored separately in observedWaveHeight; GlobalWeatherService backfills
+        // forecast waves from Open-Meteo Marine).
+        waveHeight: [],
+        observedWaveHeight: observedWaveData,
+        windData: this.extractWindData(slicedPeriods),
+        visibility: this.extractVisibilityData(slicedPeriods),
         dataWarnings: dataWarnings.length > 0 ? dataWarnings : undefined,
       };
 
       // Cache the result with 1-hour TTL (matches CLAUDE.md "reject stale data >1hr")
-      await this.cache.setWithTTL(
-        cacheKey,
-        marineForecast,
-        WEATHER_CACHE_TTL_S,
-      );
+      await this.cache.setWithTTL(cacheKey, marineForecast, WEATHER_CACHE_TTL_S);
 
       // Also store a fallback cache with longer TTL for circuit breaker scenarios
       // Store marineForecast (internal format) not validatedForecast (raw NOAA shape)
@@ -346,11 +340,8 @@ export class NOAAWeatherService {
 
       return marineForecast;
     } catch (error) {
-      this.logger.error(
-        { error, latitude, longitude },
-        "Failed to get marine forecast",
-      );
-      throw new Error("Unable to retrieve marine weather forecast");
+      this.logger.error({ error, latitude, longitude }, 'Failed to get marine forecast');
+      throw new Error('Unable to retrieve marine weather forecast');
     }
   }
 
@@ -359,10 +350,7 @@ export class NOAAWeatherService {
    * Returns null when no gust text found (caller should use estimated value).
    * SAFETY: Applies a safety floor of 1.3x sustained speed.
    */
-  private parseGustFromForecast(
-    detailedForecast: string,
-    sustainedSpeed: number,
-  ): number | null {
+  private parseGustFromForecast(detailedForecast: string, sustainedSpeed: number): number | null {
     // NWS text overwhelmingly phrases gusts as "with gusts as high as 25 mph";
     // also handle "gusts to N", "gusts up to N", "gusts around/near N".
     const match = detailedForecast.match(
@@ -371,7 +359,7 @@ export class NOAAWeatherService {
     if (!match) return null;
 
     let gustSpeed = parseInt(match[1], 10);
-    if (match[2].toLowerCase() === "mph") {
+    if (match[2].toLowerCase() === 'mph') {
       gustSpeed = Math.round(gustSpeed * 0.868976);
     }
     // Apply safety floor: never report gusts below 1.3x sustained speed
@@ -385,10 +373,7 @@ export class NOAAWeatherService {
   private extractWindData(periods: any[]): WindData[] {
     return periods.map((period) => {
       const speed = this.noaaClient.parseWindSpeed(period.windSpeed);
-      const parsedGust = this.parseGustFromForecast(
-        period.detailedForecast || "",
-        speed,
-      );
+      const parsedGust = this.parseGustFromForecast(period.detailedForecast || '', speed);
       const gustsEstimated = parsedGust === null;
       return {
         time: new Date(period.startTime),
@@ -435,17 +420,17 @@ export class NOAAWeatherService {
   /**
    * Map NOAA warning types to our internal types
    */
-  private mapWarningType(noaaEvent: string): WeatherWarning["type"] {
+  private mapWarningType(noaaEvent: string): WeatherWarning['type'] {
     const eventLower = noaaEvent.toLowerCase();
 
-    if (eventLower.includes("hurricane")) return "hurricane";
-    if (eventLower.includes("gale")) return "gale";
-    if (eventLower.includes("storm")) return "storm";
-    if (eventLower.includes("fog")) return "fog";
-    if (eventLower.includes("thunderstorm")) return "thunderstorm";
-    if (eventLower.includes("small craft")) return "small_craft";
+    if (eventLower.includes('hurricane')) return 'hurricane';
+    if (eventLower.includes('gale')) return 'gale';
+    if (eventLower.includes('storm')) return 'storm';
+    if (eventLower.includes('fog')) return 'fog';
+    if (eventLower.includes('thunderstorm')) return 'thunderstorm';
+    if (eventLower.includes('small craft')) return 'small_craft';
 
-    return "storm"; // default
+    return 'storm'; // default
   }
 
   /**
@@ -464,7 +449,7 @@ export class NOAAWeatherService {
 
     // Check active weather warnings
     const severeWarnings = forecast.warnings.filter(
-      (w) => w.severity === "extreme" || w.severity === "severe",
+      (w) => w.severity === 'extreme' || w.severity === 'severe',
     );
 
     if (severeWarnings.length > 0) {
@@ -477,28 +462,20 @@ export class NOAAWeatherService {
     // maxWindSpeed * 1.5. Tolerating gusts 50% over the limit applies the margin in
     // the unsafe direction (CLAUDE.md mandates conservative, worst-case margins).
     const dangerousWinds = forecast.windData.filter(
-      (w) =>
-        w.speed > preferences.maxWindSpeed ||
-        w.gusts > preferences.maxWindSpeed,
+      (w) => w.speed > preferences.maxWindSpeed || w.gusts > preferences.maxWindSpeed,
     );
 
     if (dangerousWinds.length > 0) {
       safe = false;
-      warnings.push(
-        `Wind speed or gusts exceeding ${preferences.maxWindSpeed} knots detected`,
-      );
+      warnings.push(`Wind speed or gusts exceeding ${preferences.maxWindSpeed} knots detected`);
     }
 
     // Check wave heights
-    const dangerousWaves = forecast.waveHeight.filter(
-      (w) => w.height > preferences.maxWaveHeight,
-    );
+    const dangerousWaves = forecast.waveHeight.filter((w) => w.height > preferences.maxWaveHeight);
 
     if (dangerousWaves.length > 0) {
       safe = false;
-      warnings.push(
-        `Wave heights exceeding ${preferences.maxWaveHeight}m detected`,
-      );
+      warnings.push(`Wave heights exceeding ${preferences.maxWaveHeight}m detected`);
     }
 
     // Check visibility
@@ -508,9 +485,7 @@ export class NOAAWeatherService {
 
     if (poorVisibility.length > 0) {
       safe = false;
-      warnings.push(
-        `Visibility below ${preferences.minVisibility} nm detected`,
-      );
+      warnings.push(`Visibility below ${preferences.minVisibility} nm detected`);
     }
 
     return { safe, warnings };
@@ -535,14 +510,11 @@ export class NOAAWeatherService {
       );
 
       if (nearbyStations.length === 0) {
-        this.logger.debug(
-          { latitude, longitude },
-          "No NDBC buoys found near location",
-        );
+        this.logger.debug({ latitude, longitude }, 'No NDBC buoys found near location');
         return {
           waveData: [],
           waveDataWarning:
-            "Wave data unavailable — no NDBC buoys within 100nm. Verify sea state independently.",
+            'Wave data unavailable — no NDBC buoys within 100nm. Verify sea state independently.',
         };
       }
 
@@ -574,10 +546,9 @@ export class NOAAWeatherService {
               stationId: station.id,
               stationName: station.name,
               observationCount: waveData.length,
-              latestWaveHeight:
-                buoyData.currentConditions?.significantWaveHeight,
+              latestWaveHeight: buoyData.currentConditions?.significantWaveHeight,
             },
-            "Wave data fetched from NDBC buoy",
+            'Wave data fetched from NDBC buoy',
           );
 
           // Use data from first station with valid observations
@@ -589,20 +560,16 @@ export class NOAAWeatherService {
         return {
           waveData: [],
           waveDataWarning:
-            "Wave data unavailable — verify sea state independently before departure.",
+            'Wave data unavailable — verify sea state independently before departure.',
         };
       }
 
       return { waveData, waveDataWarning: null };
     } catch (error) {
-      this.logger.warn(
-        { error, latitude, longitude },
-        "Failed to fetch wave data from NDBC",
-      );
+      this.logger.warn({ error, latitude, longitude }, 'Failed to fetch wave data from NDBC');
       return {
         waveData: [],
-        waveDataWarning:
-          "Wave data unavailable — verify sea state independently before departure.",
+        waveDataWarning: 'Wave data unavailable — verify sea state independently before departure.',
       };
     }
   }
@@ -615,68 +582,59 @@ export class NOAAWeatherService {
     const visibilityData: VisibilityData[] = [];
 
     for (const period of periods) {
-      const forecast = (
-        period.shortForecast +
-        " " +
-        period.detailedForecast
-      ).toLowerCase();
+      const forecast = (period.shortForecast + ' ' + period.detailedForecast).toLowerCase();
       const time = new Date(period.startTime);
 
       // Default to conservative visibility (lower than good-visibility default)
       let distance = 7; // nautical miles (conservative default per safety policy)
-      let conditions = "clear";
+      let conditions = 'clear';
 
       // Check for fog/precipitation conditions — ordered from most to least severe
-      if (forecast.includes("freezing fog")) {
+      if (forecast.includes('freezing fog')) {
         distance = 0.25;
-        conditions = "Freezing Fog";
-      } else if (forecast.includes("dense fog")) {
+        conditions = 'Freezing Fog';
+      } else if (forecast.includes('dense fog')) {
         distance = 0.25; // Less than 1/4 mile
-        conditions = "Dense Fog";
-      } else if (
-        forecast.includes("patchy fog") ||
-        forecast.includes("areas of fog")
-      ) {
+        conditions = 'Dense Fog';
+      } else if (forecast.includes('patchy fog') || forecast.includes('areas of fog')) {
         distance = 1; // 1-3 miles
-        conditions = "Patchy Fog";
-      } else if (forecast.includes("fog")) {
+        conditions = 'Patchy Fog';
+      } else if (forecast.includes('fog')) {
         distance = 0.5; // 1/2 mile
-        conditions = "Fog";
-      } else if (forecast.includes("freezing drizzle")) {
+        conditions = 'Fog';
+      } else if (forecast.includes('freezing drizzle')) {
         distance = 1;
-        conditions = "Freezing Drizzle";
-      } else if (forecast.includes("blowing snow")) {
+        conditions = 'Freezing Drizzle';
+      } else if (forecast.includes('blowing snow')) {
         distance = 0.5;
-        conditions = "Blowing Snow";
-      } else if (forecast.includes("mist") || forecast.includes("haze")) {
+        conditions = 'Blowing Snow';
+      } else if (forecast.includes('mist') || forecast.includes('haze')) {
         distance = 3; // 3-5 miles
-        conditions = "Mist/Haze";
-      } else if (forecast.includes("smoke")) {
+        conditions = 'Mist/Haze';
+      } else if (forecast.includes('smoke')) {
         distance = 2;
-        conditions = "Smoke";
-      } else if (forecast.includes("rain") && forecast.includes("heavy")) {
+        conditions = 'Smoke';
+      } else if (forecast.includes('rain') && forecast.includes('heavy')) {
         distance = 2;
-        conditions = "Heavy Rain";
-      } else if (forecast.includes("snow") && forecast.includes("heavy")) {
+        conditions = 'Heavy Rain';
+      } else if (forecast.includes('snow') && forecast.includes('heavy')) {
         distance = 0.5;
-        conditions = "Heavy Snow";
-      } else if (forecast.includes("thunderstorm")) {
+        conditions = 'Heavy Snow';
+      } else if (forecast.includes('thunderstorm')) {
         distance = 2;
-        conditions = "Thunderstorms";
+        conditions = 'Thunderstorms';
       }
 
       // Parse explicit visibility values from detailed forecast
       // Examples: "visibility 1 mile", "visibility 1 mi", "visibility one quarter mile"
-      const visMatch = forecast.match(
-        /visibility[:\s]+(\d+(?:\.\d+)?)\s*(mile|mi\b|nm|nautical)/i,
-      );
+      const visMatch = forecast.match(/visibility[:\s]+(\d+(?:\.\d+)?)\s*(mile|mi\b|nm|nautical)/i);
       if (visMatch) {
         distance = parseFloat(visMatch[1]);
         // SAFETY: VisibilityData.distance is nautical miles. NWS text uses STATUTE
         // miles ("visibility 3 miles"); 1 sm = 0.869 nm. Storing sm as nm overstates
         // visibility ~15% — optimistic in the unsafe direction against minVisibility.
         const unit = visMatch[2].toLowerCase();
-        if (unit === "mile" || unit === "mi") {
+        if (unit === 'mile' || unit === 'mi') {
           distance = distance * 0.868976;
         }
       }
@@ -685,14 +643,11 @@ export class NOAAWeatherService {
         /visibility[:\s]+(one\s+)?(?:quarter|half|three\s+quarter)/i,
       );
       if (fractionMatch) {
-        if (
-          forecast.includes("quarter") &&
-          !forecast.includes("three quarter")
-        ) {
+        if (forecast.includes('quarter') && !forecast.includes('three quarter')) {
           distance = 0.25;
-        } else if (forecast.includes("half")) {
+        } else if (forecast.includes('half')) {
           distance = 0.5;
-        } else if (forecast.includes("three quarter")) {
+        } else if (forecast.includes('three quarter')) {
           distance = 0.75;
         }
       }

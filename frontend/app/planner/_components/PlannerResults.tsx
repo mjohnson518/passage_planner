@@ -1,27 +1,24 @@
-"use client";
+'use client';
 
-import { useState } from "react";
-import { DepartureComparisonCards } from "../../components/planner/DepartureComparisonCards";
-import { RiskScoreCard } from "../../components/planner/RiskScoreCard";
-import { ModelAgreementCard } from "../../components/planner/ModelAgreementCard";
-import { PlannerSafetyBanners } from "./PlannerSafetyBanners";
-import { RouteAdjustmentNote } from "./RouteAdjustmentNote";
-import { SafetyDecisionCard } from "./SafetyDecisionCard";
-import { RouteSummaryCard } from "./RouteSummaryCard";
-import { WeatherResultsCard } from "./WeatherResultsCard";
-import { RouteWeatherTimeline } from "./RouteWeatherTimeline";
-import { TidalResultsCard } from "./TidalResultsCard";
-import { NavigationWarningsCard } from "./NavigationWarningsCard";
-import { SafetyAnalysisCard } from "./SafetyAnalysisCard";
-import { PortInfoCard } from "./PortInfoCard";
-import { RouteVisualizationCard } from "./RouteVisualizationCard";
-import { WaypointTable } from "./WaypointTable";
-import { PassageSummaryCard } from "./PassageSummaryCard";
-import type { PlannerFormData } from "./planner-form-types";
+import { DepartureComparisonCards } from '../../components/planner/DepartureComparisonCards';
+import { RiskScoreCard } from '../../components/planner/RiskScoreCard';
+import { ModelAgreementCard } from '../../components/planner/ModelAgreementCard';
+import { PlannerSafetyBanners } from './PlannerSafetyBanners';
+import { SafetyDecisionCard } from './SafetyDecisionCard';
+import { RouteSummaryCard } from './RouteSummaryCard';
+import { WeatherResultsCard } from './WeatherResultsCard';
+import { TidalResultsCard } from './TidalResultsCard';
+import { NavigationWarningsCard } from './NavigationWarningsCard';
+import { SafetyAnalysisCard } from './SafetyAnalysisCard';
+import { PortInfoCard } from './PortInfoCard';
+import { RouteVisualizationCard } from './RouteVisualizationCard';
+import { PassageSummaryCard } from './PassageSummaryCard';
+import { WatchOfficerBriefingCard } from './WatchOfficerBriefingCard';
+import type { PlannerFormData } from './planner-form-types';
 import type {
   PassagePlanningResponse,
   CompareResponse,
-} from "../../../lib/services/passagePlanningService";
+} from '../../../lib/services/passagePlanningService';
 
 interface PlannerResultsProps {
   passagePlan: PassagePlanningResponse;
@@ -44,49 +41,25 @@ export function PlannerResults({
   onSelectCompare,
   onSaved,
 }: PlannerResultsProps) {
-  // ROUTE_INFEASIBLE — the route crosses land and must never be presented as
-  // usable: suppress the GO-looking verdict cards (SafetyDecisionCard,
-  // RiskScoreCard) and disable save/export/float-plan actions. The banner,
-  // warnings, and route map stay visible so the mariner can see WHY.
-  const routeInfeasible = passagePlan.status === "ROUTE_INFEASIBLE";
-
-  // Waypoint-table row click → pan/open on the route map. The nonce lets a
-  // repeat click on the same row re-trigger the pan.
-  const [focusedWaypoint, setFocusedWaypoint] = useState<{
-    index: number;
-    nonce: number;
-  } | null>(null);
   return (
     <>
       {/* Persistent WebSocket connection status — always visible when a plan is displayed */}
       <div
-        className={`text-xs px-3 py-1.5 rounded mb-2 flex items-center gap-2 ${connected ? "bg-success/10 text-success" : "bg-destructive/10 text-destructive"}`}
+        className={`text-xs px-3 py-1.5 rounded mb-2 flex items-center gap-2 ${connected ? 'bg-success/10 text-success' : 'bg-destructive/10 text-destructive'}`}
       >
-        <span
-          className={`h-2 w-2 rounded-full ${connected ? "bg-success" : "bg-destructive"}`}
-        />
-        {connected
-          ? "Live updates connected"
-          : "Disconnected — data may be stale"}
+        <span className={`h-2 w-2 rounded-full ${connected ? 'bg-success' : 'bg-destructive'}`} />
+        {connected ? 'Live updates connected' : 'Disconnected — data may be stale'}
       </div>
 
       {/* Passage Plan Results - All 6 Data Sources */}
       <div className="space-y-6 mb-6">
         <PlannerSafetyBanners passagePlan={passagePlan} />
 
-        {/* Auto-reroute note — informational (blue), never warning-styled.
-            Shown below the safety banners and above the route card when the
-            router adjusted the route to stay in navigable water. Suppressed
-            when infeasible — "we adjusted your route" beside "unable to
-            compute a navigable route" would be incoherent. */}
-        {!routeInfeasible && passagePlan.routeAdjustment && (
-          <RouteAdjustmentNote adjustment={passagePlan.routeAdjustment} />
-        )}
+        {/* Safety Decision - PROMINENT DISPLAY */}
+        <SafetyDecisionCard passagePlan={passagePlan} />
 
-        {/* Safety Decision - PROMINENT DISPLAY. Suppressed when the route is
-            infeasible — a GO/CAUTION verdict beside "not navigable" would be
-            incoherent. */}
-        {!routeInfeasible && <SafetyDecisionCard passagePlan={passagePlan} />}
+        {/* Neuro-Symbolic OpenRouter 5-Agent Watch Officer Briefing & Co-Pilot */}
+        <WatchOfficerBriefingCard passagePlan={passagePlan} />
 
         {/* Route Summary */}
         <RouteSummaryCard passagePlan={passagePlan} />
@@ -106,9 +79,7 @@ export function PlannerResults({
             backend produced a score (i.e. for every authenticated plan).
             Decision support, not a decision — the disclaimers inside the
             card make that contract explicit. */}
-        {!routeInfeasible && passagePlan.riskScore && (
-          <RiskScoreCard riskScore={passagePlan.riskScore} />
-        )}
+        {passagePlan.riskScore && <RiskScoreCard riskScore={passagePlan.riskScore} />}
 
         {/* R1 — Multi-model agreement (Premium). Shown when the user
             requested multi-model AND the server returned data; otherwise the
@@ -127,13 +98,6 @@ export function PlannerResults({
           destinationLabel={formData.destination}
         />
 
-        {/* Time-aligned weather along the route (stint 6). Suppressed when
-            infeasible — a per-ETA weather timeline for a route that crosses
-            land reads as usable navigation data. */}
-        {!routeInfeasible && passagePlan.routeWeather && (
-          <RouteWeatherTimeline routeWeather={passagePlan.routeWeather} />
-        )}
-
         {/* Tidal Data */}
         <TidalResultsCard passagePlan={passagePlan} />
 
@@ -146,9 +110,7 @@ export function PlannerResults({
         {/* Port Information */}
         <PortInfoCard passagePlan={passagePlan} />
 
-        {/* Interactive Route Map — always rendered (the map is exactly how a
-            mariner sees WHERE an infeasible route crosses land), but
-            save/export/float-plan actions are disabled when infeasible. */}
+        {/* Interactive Route Map */}
         <RouteVisualizationCard
           passagePlan={passagePlan}
           departure={formData.departure}
@@ -158,22 +120,7 @@ export function PlannerResults({
           destinationCoords={formData.destinationCoords}
           savedPassageId={savedPassageId}
           onSaved={onSaved}
-          suppressActions={routeInfeasible}
-          focusWaypoint={focusedWaypoint}
         />
-
-        {/* Per-waypoint table (position / ETA / leg / cumulative distance).
-            Suppressed when infeasible like the other detail cards — a leg
-            table for a route that crosses land reads as usable data. */}
-        {!routeInfeasible && (
-          <WaypointTable
-            waypoints={passagePlan.route?.waypoints ?? []}
-            selectedIndex={focusedWaypoint?.index ?? null}
-            onSelect={(index) =>
-              setFocusedWaypoint({ index, nonce: Date.now() })
-            }
-          />
-        )}
 
         {/* Summary and Recommendations */}
         <PassageSummaryCard passagePlan={passagePlan} />

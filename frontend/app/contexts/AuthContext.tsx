@@ -1,4 +1,4 @@
-"use client";
+'use client';
 
 import {
   createContext,
@@ -8,22 +8,27 @@ import {
   useMemo,
   useReducer,
   ReactNode,
-} from "react";
-import { User, Session } from "@supabase/supabase-js";
-import { useRouter } from "next/navigation";
-import { config } from "../config";
-import { toast } from "sonner";
-import { getSupabase } from "../lib/supabase-client";
+} from 'react';
+import { User, Session } from '@supabase/supabase-js';
+import { useRouter } from 'next/navigation';
+import { toast } from 'sonner';
+import { getSupabase } from '../lib/supabase-client';
 
 interface AuthContextType {
   user: User | null;
   session: Session | null;
   loading: boolean;
-  signUp: (email: string, password: string) => Promise<void>;
+  signUp: (
+    email: string,
+    password: string,
+    fullName?: string,
+  ) => Promise<{ needsEmailVerification: boolean }>;
   signIn: (email: string, password: string) => Promise<void>;
+  signInWithMagicLink: (email: string, redirectTo?: string) => Promise<void>;
   signOut: () => Promise<void>;
   resetPassword: (email: string) => Promise<void>;
-  updateProfile: (data: any) => Promise<void>;
+  updatePassword: (newPassword: string) => Promise<void>;
+  updateProfile: (data: Record<string, unknown>) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -34,9 +39,7 @@ interface AuthState {
   loading: boolean;
 }
 
-type AuthAction =
-  | { type: "sessionResolved"; session: Session | null }
-  | { type: "loadingDone" };
+type AuthAction = { type: 'sessionResolved'; session: Session | null } | { type: 'loadingDone' };
 
 const INITIAL_AUTH_STATE: AuthState = {
   user: null,
@@ -46,13 +49,13 @@ const INITIAL_AUTH_STATE: AuthState = {
 
 function authReducer(state: AuthState, action: AuthAction): AuthState {
   switch (action.type) {
-    case "sessionResolved":
+    case 'sessionResolved':
       return {
         user: action.session?.user ?? null,
         session: action.session,
         loading: false,
       };
-    case "loadingDone":
+    case 'loadingDone':
       return { ...state, loading: false };
     default:
       return state;
@@ -60,47 +63,32 @@ function authReducer(state: AuthState, action: AuthAction): AuthState {
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [{ user, session, loading }, dispatch] = useReducer(
-    authReducer,
-    INITIAL_AUTH_STATE,
-  );
+  const [{ user, session, loading }, dispatch] = useReducer(authReducer, INITIAL_AUTH_STATE);
   const { push } = useRouter();
-
-  // Lazy load Supabase client
   const supabase = getSupabase();
 
   useEffect(() => {
     if (!supabase) {
-      dispatch({ type: "loadingDone" });
+      dispatch({ type: 'loadingDone' });
       return;
     }
 
-    // Check active sessions
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      dispatch({ type: "sessionResolved", session });
-    });
+    supabase.auth
+      .getSession()
+      .then(({ data: { session } }: { data: { session: Session | null } }) => {
+        dispatch({ type: 'sessionResolved', session });
+      });
 
-    // Listen for auth changes
+    // IMPORTANT: Never trigger router.push() on SIGNED_IN inside onAuthStateChange!
+    // Supabase JS v2 emits SIGNED_IN on browser tab refocus and token refresh;
+    // redirecting here would yank mariners out of /planner and wipe unsaved routes.
+    // Explicit navigation belongs in login/signup/callback handlers only.
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (event, session) => {
-      dispatch({ type: "sessionResolved", session });
-
-      if (event === "SIGNED_IN" && session?.user?.id) {
-        // Check if user needs onboarding (e.g., no boat profiles)
-        const { data: boats } = await supabase
-          .from("boat_profiles")
-          .select("id")
-          .eq("user_id", session.user.id)
-          .limit(1);
-
-        if (!boats || boats.length === 0) {
-          push("/onboarding");
-        } else {
-          push("/dashboard");
-        }
-      } else if (event === "SIGNED_OUT") {
-        push("/");
+    } = supabase.auth.onAuthStateChange((event: string, nextSession: Session | null) => {
+      dispatch({ type: 'sessionResolved', session: nextSession });
+      if (event === 'SIGNED_OUT') {
+        push('/');
       }
     });
 
@@ -108,39 +96,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [push, supabase]);
 
   const signUp = useCallback(
-    async (email: string, password: string) => {
+    async (email: string, password: string, fullName?: string) => {
       if (!supabase) {
-        toast.error("Authentication not available");
-        return;
+        throw new Error('Authentication service is not configured.');
       }
-
-      try {
-        const { data, error } = await supabase.auth.signUp({
-          email,
-          password,
-          options: {
-            data: {
-              subscription_tier: "free",
-              signup_source: "web",
-            },
+      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+      const { data, error } = await supabase.auth.signUp({
+        email,
+        password,
+        options: {
+          emailRedirectTo: origin ? `${origin}/auth/callback?next=/onboarding` : undefined,
+          // Never place subscription_tier/role in user-writable user_metadata.
+          data: {
+            ...(fullName ? { full_name: fullName.trim() } : {}),
+            signup_source: 'web',
           },
-        });
-
-        if (error) throw error;
-
-        toast.success("Account created!", {
-          description: "Please check your email to verify your account.",
-        });
-
-        // NOTE: the profile row is provisioned server-side (Supabase trigger /
-        // orchestrator on first authenticated request). The previous
-        // client-side POST /api/users/profile hit a nonexistent endpoint and
-        // its unchecked failure was silently swallowed on every signup, so it
-        // has been removed rather than left as dead, misleading code.
-      } catch (error: any) {
-        toast.error("Signup failed", { description: error.message });
-        throw error;
-      }
+        },
+      });
+      if (error) throw error;
+      return { needsEmailVerification: !data.session };
     },
     [supabase],
   );
@@ -148,97 +122,97 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signIn = useCallback(
     async (email: string, password: string) => {
       if (!supabase) {
-        toast.error("Authentication not available", {
-          description: "Please configure Supabase environment variables.",
-        });
         throw new Error(
-          "Supabase is not configured. Please set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY.",
+          'Supabase is not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY.',
         );
       }
+      const { error } = await supabase.auth.signInWithPassword({
+        email,
+        password,
+      });
+      if (error) throw error;
+    },
+    [supabase],
+  );
 
-      try {
-        const { error } = await supabase.auth.signInWithPassword({
-          email,
-          password,
-        });
-
-        if (error) throw error;
-
-        toast.success("Welcome back!", {
-          description: "You have successfully signed in.",
-        });
-      } catch (error: any) {
-        toast.error("Login failed", { description: error.message });
-        throw error;
+  const signInWithMagicLink = useCallback(
+    async (email: string, redirectTo?: string) => {
+      if (!supabase) {
+        throw new Error('Authentication service is not configured.');
       }
+      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+      const safeNext =
+        redirectTo && redirectTo.startsWith('/') && !redirectTo.startsWith('//')
+          ? redirectTo
+          : '/planner';
+      const { error } = await supabase.auth.signInWithOtp({
+        email,
+        options: {
+          emailRedirectTo: `${origin}/auth/callback?next=${encodeURIComponent(safeNext)}`,
+        },
+      });
+      if (error) throw error;
     },
     [supabase],
   );
 
   const signOut = useCallback(async () => {
     if (!supabase) {
-      toast.error("Authentication not available");
+      toast.error('Authentication not available');
       return;
     }
-
-    try {
-      const { error } = await supabase.auth.signOut();
-      if (error) throw error;
-
-      toast("Signed out", {
-        description: "You have been signed out successfully.",
-      });
-    } catch (error: any) {
-      toast.error("Error signing out", { description: error.message });
+    const { error } = await supabase.auth.signOut();
+    if (error) {
+      toast.error('Error signing out', { description: error.message });
+      return;
     }
+    toast('Signed out', {
+      description: 'You have been signed out successfully.',
+    });
   }, [supabase]);
 
   const resetPassword = useCallback(
     async (email: string) => {
       if (!supabase) {
-        toast.error("Authentication not available");
-        return;
+        throw new Error('Authentication service is not configured.');
       }
+      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+      const { error } = await supabase.auth.resetPasswordForEmail(email, {
+        // Route through /auth/callback so @supabase/ssr exchanges the PKCE
+        // recovery code into a cookie session before rendering Step 2.
+        redirectTo: `${origin}/auth/callback?next=${encodeURIComponent('/reset-password?mode=update')}`,
+      });
+      if (error) throw error;
+    },
+    [supabase],
+  );
 
-      try {
-        const { error } = await supabase.auth.resetPasswordForEmail(email, {
-          redirectTo: `${window.location.origin}/reset-password`,
-        });
-
-        if (error) throw error;
-
-        toast.success("Password reset email sent", {
-          description: "Check your email for the password reset link.",
-        });
-      } catch (error: any) {
-        toast.error("Password reset failed", { description: error.message });
-        throw error;
+  const updatePassword = useCallback(
+    async (newPassword: string) => {
+      if (!supabase) {
+        throw new Error('Authentication service is not configured.');
       }
+      const { error } = await supabase.auth.updateUser({
+        password: newPassword,
+      });
+      if (error) throw error;
     },
     [supabase],
   );
 
   const updateProfile = useCallback(
-    async (data: any) => {
+    async (data: Record<string, unknown>) => {
       if (!supabase) {
-        toast.error("Authentication not available");
-        return;
+        throw new Error('Authentication service is not configured.');
       }
-
-      try {
-        const { error } = await supabase.auth.updateUser({
-          data,
-        });
-
-        if (error) throw error;
-
-        toast.success("Profile updated", {
-          description: "Your profile has been updated successfully.",
-        });
-      } catch (error: any) {
-        toast.error("Update failed", { description: error.message });
-        throw error;
-      }
+      // Strip privileged keys defensively client-side as well
+      const safeData = { ...data };
+      delete safeData.subscription_tier;
+      delete safeData.role;
+      delete safeData.is_whitelisted;
+      const { error } = await supabase.auth.updateUser({ data: safeData });
+      if (error) throw error;
+      toast.success('Profile updated');
     },
     [supabase],
   );
@@ -250,8 +224,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       loading,
       signUp,
       signIn,
+      signInWithMagicLink,
       signOut,
       resetPassword,
+      updatePassword,
       updateProfile,
     }),
     [
@@ -260,8 +236,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       loading,
       signUp,
       signIn,
+      signInWithMagicLink,
       signOut,
       resetPassword,
+      updatePassword,
       updateProfile,
     ],
   );
@@ -272,7 +250,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 export function useAuth() {
   const context = useContext(AuthContext);
   if (context === undefined) {
-    throw new Error("useAuth must be used within an AuthProvider");
+    throw new Error('useAuth must be used within an AuthProvider');
   }
   return context;
 }

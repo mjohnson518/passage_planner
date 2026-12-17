@@ -12,7 +12,13 @@
     "dev": "concurrently 'npm run dev:frontend' 'npm run dev:orchestrator' 'npm run dev:agents'",
     "dev:frontend": "npm --workspace=frontend run dev",
     "dev:orchestrator": "npm --workspace=orchestrator run dev",
-    "dev:agents": "concurrently 'npm --workspace=agents/weather run dev' 'npm --workspace=agents/wind run dev' 'npm --workspace=agents/tidal run dev'",
+    "dev:agents": "concurrently 'npm --workspace=agents/weather run dev' 'npm --workspace=agents/tidal run dev' 'npm --workspace=agents/route run dev' 'npm --workspace=agents/safety run dev'",
+    "db:migrate": "node scripts/run-migrations.mjs",
+    "db:migrate:dry": "node scripts/run-migrations.mjs --dry-run",
+    "cf:dev": "cd cloudflare/gateway && cf dev",
+    "cf:build": "cd cloudflare/gateway && cf build",
+    "cf:deploy": "cd cloudflare/gateway && cf deploy",
+    "cf:deploy:dry": "cd cloudflare/gateway && cf deploy --dry-run",
     "build": "npm run build:shared && npm run build:all",
     "build:shared": "npm --workspace=shared run build",
     "build:all": "npm --workspaces run build",
@@ -74,7 +80,7 @@
     "tailwind-merge": "^3.3.1",
     "uuid": "^11.1.0"
   },
-  "description": "Helmwise — a maritime passage planning SaaS. The orchestrator (Express + Socket.io) coordinates specialized in-process services for weather forecasting, tidal predictions, port information, safety analysis, and route calculation. Each service implements MCP tool schemas so it can also run as a standalone MCP server, but in the production single-process deployment they are invoked as in-process classes (no MCP transport at runtime).",
+  "description": "Helmwise — Neuro-symbolic multi-agent AI maritime passage planning platform. Deterministic safety, routing, weather, and tidal engines hold absolute veto power while OpenRouter-powered specialized AI agents provide conversational planning, MetOcean synthesis, coastal pilotage, and adversarial safety briefings.",
   "directories": {
     "doc": "docs",
     "test": "tests"

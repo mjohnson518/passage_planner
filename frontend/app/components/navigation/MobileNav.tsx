@@ -1,85 +1,70 @@
-'use client'
+'use client';
 
-import Link from 'next/link'
-import { usePathname } from 'next/navigation'
-import { 
-  Home, 
-  Map, 
-  History, 
-  User,
-  Plus
-} from 'lucide-react'
-import { cn } from '../../lib/utils'
+import Link from 'next/link';
+import { usePathname } from 'next/navigation';
+import { Compass, History, Ship, Settings } from 'lucide-react';
+import { cn } from '../../lib/utils';
+import { useAuth } from '../../contexts/AuthContext';
 
-interface NavItem {
-  name: string
-  href: string
-  icon: React.ComponentType<{ className?: string }>
-  requireAuth: boolean
-}
+const navItems = [
+  { name: 'Plan', href: '/planner', icon: Compass },
+  { name: 'Passages', href: '/passages', icon: History },
+  { name: 'Vessels', href: '/account/vessels', icon: Ship },
+  { name: 'Settings', href: '/settings', icon: Settings },
+];
 
-const navItems: NavItem[] = [
-  {
-    name: 'Home',
-    href: '/dashboard',
-    icon: Home,
-    requireAuth: true
-  },
-  {
-    name: 'History',
-    href: '/passages',
-    icon: History,
-    requireAuth: true
-  },
-  {
-    name: 'Plan',
-    href: '/planner',
-    icon: Plus,
-    requireAuth: true
-  },
-  {
-    name: 'Account',
-    href: '/account',
-    icon: User,
-    requireAuth: true
-  }
-]
+const PUBLIC_PATHS = [
+  '/',
+  '/login',
+  '/signup',
+  '/reset-password',
+  '/pricing',
+  '/docs',
+  '/about',
+  '/contact',
+  '/privacy',
+  '/terms',
+  '/cookies',
+  '/p/',
+];
 
 export function MobileNav() {
-  const pathname = usePathname()
+  const pathname = usePathname() || '/';
+  const { user, loading } = useAuth();
 
-  // Don't show on non-app pages
-  if (pathname === '/' || pathname === '/login' || pathname === '/signup') {
-    return null
+  const isPublic = PUBLIC_PATHS.some((p) =>
+    p.endsWith('/') ? pathname.startsWith(p) : pathname === p,
+  );
+  if (loading || !user || isPublic) {
+    return null;
   }
 
   return (
-    <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-50 bg-background border-t border-border">
-      <div className="grid grid-cols-4 gap-1 p-2">
+    <nav
+      aria-label="Mobile cockpit navigation"
+      className="lg:hidden fixed bottom-0 left-0 right-0 z-50 bg-background/95 backdrop-blur-xl border-t border-border safe-bottom"
+    >
+      <div className="grid grid-cols-4 gap-1 px-2 py-1.5">
         {navItems.map((item) => {
-          const isActive = pathname === item.href
-          const Icon = item.icon
-          
+          const isActive = pathname === item.href || pathname.startsWith(`${item.href}/`);
+          const Icon = item.icon;
           return (
             <Link
               key={item.href}
               href={item.href}
               className={cn(
-                'flex flex-col items-center justify-center py-2 px-3 rounded-lg transition-colors',
-                isActive 
-                  ? 'bg-primary/10 text-primary' 
-                  : 'text-muted-foreground hover:text-foreground hover:bg-accent'
+                'flex flex-col items-center justify-center py-2 px-2 rounded-xl transition-colors',
+                isActive
+                  ? 'bg-primary/15 text-primary font-semibold'
+                  : 'text-muted-foreground hover:text-foreground',
               )}
             >
-              <Icon className={cn(
-                'h-5 w-5 mb-1',
-                item.href === '/planner' && !isActive && 'h-6 w-6'
-              )} />
-              <span className="text-xs font-medium">{item.name}</span>
+              <Icon className="h-5 w-5 mb-0.5" />
+              <span className="text-[11px]">{item.name}</span>
             </Link>
-          )
+          );
         })}
       </div>
     </nav>
-  )
-} 
+  );
+}

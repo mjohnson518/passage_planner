@@ -1,16 +1,17 @@
-"use client";
+'use client';
 
-import { useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import Link from "next/link";
-import { ChevronDown, Download, Sparkles } from "lucide-react";
-import { Button } from "../ui/button";
-import { cn } from "../../lib/utils";
-import { toast } from "sonner";
-import type { PassageExport } from "../../types/shared";
-import { logger } from "../../lib/logger";
+import { useEffect, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { authedFetch } from '../../lib/apiClient';
+import Link from 'next/link';
+import { ChevronDown, Download, Sparkles } from 'lucide-react';
+import { Button } from '../ui/button';
+import { cn } from '../../lib/utils';
+import { toast } from 'sonner';
+import type { PassageExport } from '../../types/shared';
+import { logger } from '../../lib/logger';
 
-type FormatId = "gpx" | "rtz" | "garmin" | "opencpn";
+type FormatId = 'gpx' | 'rtz' | 'garmin' | 'opencpn';
 
 interface FormatMeta {
   id: FormatId;
@@ -23,36 +24,35 @@ interface FormatMeta {
 
 const FORMATS: FormatMeta[] = [
   {
-    id: "gpx",
-    label: "GPX (generic)",
-    description: "Universal format — accepted by virtually every chartplotter.",
-    extension: "gpx",
-    mime: "application/gpx+xml",
+    id: 'gpx',
+    label: 'GPX (generic)',
+    description: 'Universal format — accepted by virtually every chartplotter.',
+    extension: 'gpx',
+    mime: 'application/gpx+xml',
     premium: false,
   },
   {
-    id: "rtz",
-    label: "RTZ — Raymarine / B&G / Simrad / Furuno",
-    description: "ISO/IEC 17984 route exchange. Most modern ECDIS plotters.",
-    extension: "rtz",
-    mime: "application/vnd.rtz+xml",
+    id: 'rtz',
+    label: 'RTZ — Raymarine / B&G / Simrad / Furuno',
+    description: 'ISO/IEC 17984 route exchange. Most modern ECDIS plotters.',
+    extension: 'rtz',
+    mime: 'application/vnd.rtz+xml',
     premium: true,
   },
   {
-    id: "garmin",
-    label: "Garmin GPX (GPSMAP / ECHOMAP)",
-    description:
-      "GPX with Garmin icon hints. NOT FIT — FIT is for fitness, not routes.",
-    extension: "gpx",
-    mime: "application/gpx+xml",
+    id: 'garmin',
+    label: 'Garmin GPX (GPSMAP / ECHOMAP)',
+    description: 'GPX with Garmin icon hints. NOT FIT — FIT is for fitness, not routes.',
+    extension: 'gpx',
+    mime: 'application/gpx+xml',
     premium: true,
   },
   {
-    id: "opencpn",
-    label: "OpenCPN GPX",
-    description: "GPX with OpenCPN extensions for color and route GUID.",
-    extension: "gpx",
-    mime: "application/gpx+xml",
+    id: 'opencpn',
+    label: 'OpenCPN GPX',
+    description: 'GPX with OpenCPN extensions for color and route GUID.',
+    extension: 'gpx',
+    mime: 'application/gpx+xml',
     premium: true,
   },
 ];
@@ -80,14 +80,19 @@ export function ChartplotterExportMenu({
 
   // `null` while loading; `true`/`false` once the tier is known.
   const { data: isPremium = null } = useQuery<boolean>({
-    queryKey: ["profile", "export-premium"],
+    queryKey: ['profile', 'export-premium'],
     queryFn: async () => {
       try {
-        const res = await fetch("/api/profile", { credentials: "include" });
-        if (!res.ok) return false;
-        const data = (await res.json()) as { subscription_tier?: string };
-        const tier = data.subscription_tier ?? "free";
-        return tier !== "free";
+        const res = await authedFetch('/api/entitlements');
+        if (res.ok) {
+          const data = await res.json();
+          const eff = data?.entitlements?.effectiveTier ?? 'free';
+          return eff !== 'free' || (data?.entitlements?.voyageCredits ?? 0) > 0;
+        }
+        const fallback = await authedFetch('/api/profile');
+        if (!fallback.ok) return false;
+        const data = (await fallback.json()) as { subscription_tier?: string };
+        return (data.subscription_tier ?? 'free') !== 'free';
       } catch {
         return false;
       }
@@ -97,24 +102,21 @@ export function ChartplotterExportMenu({
   useEffect(() => {
     if (!open) return;
     const handler = (e: MouseEvent) => {
-      if (
-        containerRef.current &&
-        !containerRef.current.contains(e.target as Node)
-      ) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setOpen(false);
       }
     };
-    window.addEventListener("mousedown", handler);
-    return () => window.removeEventListener("mousedown", handler);
+    window.addEventListener('mousedown', handler);
+    return () => window.removeEventListener('mousedown', handler);
   }, [open]);
 
   const handlePick = async (fmt: FormatMeta) => {
     if (fmt.premium && isPremium === false) {
       toast.error(`${fmt.label} is a Premium export format.`, {
         action: {
-          label: "Upgrade",
+          label: 'Upgrade',
           onClick: () => {
-            window.location.href = "/pricing";
+            window.location.href = '/pricing';
           },
         },
       });
@@ -128,11 +130,11 @@ export function ChartplotterExportMenu({
       downloadBlob(content, `${filenameStem}.${fmt.extension}`, fmt.mime);
       toast.success(`${fmt.label} exported`);
     } catch (err) {
-      logger.error("Chartplotter export failed", {
+      logger.error('Chartplotter export failed', {
         format: fmt.id,
         error: String(err),
       });
-      toast.error(err instanceof Error ? err.message : "Export failed.");
+      toast.error(err instanceof Error ? err.message : 'Export failed.');
     } finally {
       setBusy(false);
     }
@@ -150,10 +152,7 @@ export function ChartplotterExportMenu({
         <Download className="h-4 w-4 mr-2" />
         Export
         <ChevronDown
-          className={cn(
-            "h-3.5 w-3.5 ml-1 transition-transform",
-            open && "rotate-180",
-          )}
+          className={cn('h-3.5 w-3.5 ml-1 transition-transform', open && 'rotate-180')}
         />
       </Button>
       {open && (
@@ -167,16 +166,14 @@ export function ChartplotterExportMenu({
                     type="button"
                     onClick={() => handlePick(fmt)}
                     className={cn(
-                      "w-full text-left px-3 py-2.5 hover:bg-muted/60 transition-colors",
-                      locked && "opacity-80",
+                      'w-full text-left px-3 py-2.5 hover:bg-muted/60 transition-colors',
+                      locked && 'opacity-80',
                     )}
                   >
                     <div className="flex items-start gap-2">
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-sm font-medium">
-                            {fmt.label}
-                          </span>
+                          <span className="text-sm font-medium">{fmt.label}</span>
                           {fmt.premium && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 text-primary px-1.5 py-0.5 text-[10px] font-medium">
                               <Sparkles className="h-2.5 w-2.5" />
@@ -184,9 +181,7 @@ export function ChartplotterExportMenu({
                             </span>
                           )}
                         </div>
-                        <p className="text-xs text-muted-foreground mt-0.5">
-                          {fmt.description}
-                        </p>
+                        <p className="text-xs text-muted-foreground mt-0.5">{fmt.description}</p>
                       </div>
                     </div>
                   </button>
@@ -196,12 +191,9 @@ export function ChartplotterExportMenu({
           </ul>
           {isPremium === false && (
             <div className="border-t border-border p-2 text-xs text-muted-foreground">
-              <Link
-                href="/pricing"
-                className="text-primary hover:underline font-medium"
-              >
+              <Link href="/pricing" className="text-primary hover:underline font-medium">
                 Upgrade to Premium
-              </Link>{" "}
+              </Link>{' '}
               to unlock chartplotter-native exports.
             </div>
           )}
@@ -218,24 +210,20 @@ async function renderFormat(
 ): Promise<string> {
   // Dynamic-import so we only ship the bytes of the format the user picks.
   switch (id) {
-    case "gpx": {
-      const { passageToGPX } = await import("../../lib/export/gpx");
+    case 'gpx': {
+      const { passageToGPX } = await import('../../lib/export/gpx');
       return passageToGPX(passage);
     }
-    case "rtz": {
-      const { passageToRTZ } = await import("../../lib/export/rtz");
+    case 'rtz': {
+      const { passageToRTZ } = await import('../../lib/export/rtz');
       return passageToRTZ(passage, { vesselName });
     }
-    case "garmin": {
-      const { passageToGarminGPX } = await import(
-        "../../lib/export/garmin-gpx"
-      );
+    case 'garmin': {
+      const { passageToGarminGPX } = await import('../../lib/export/garmin-gpx');
       return passageToGarminGPX(passage, { vesselName });
     }
-    case "opencpn": {
-      const { passageToOpenCPNGPX } = await import(
-        "../../lib/export/opencpn-gpx"
-      );
+    case 'opencpn': {
+      const { passageToOpenCPNGPX } = await import('../../lib/export/opencpn-gpx');
       return passageToOpenCPNGPX(passage);
     }
   }
@@ -244,7 +232,7 @@ async function renderFormat(
 function downloadBlob(content: string, filename: string, mime: string): void {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
+  const a = document.createElement('a');
   a.href = url;
   a.download = filename;
   document.body.appendChild(a);

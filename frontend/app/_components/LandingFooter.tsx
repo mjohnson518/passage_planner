@@ -1,60 +1,63 @@
-import Link from "next/link";
-import { Anchor } from "lucide-react";
+import Link from 'next/link';
+import { Anchor } from 'lucide-react';
 
 const PRODUCT_LINKS = [
-  { label: "Features", href: "/features" },
-  { label: "Pricing", href: "/pricing" },
-  { label: "Documentation", href: "/docs" },
-  { label: "Changelog", href: "/changelog" },
+  { label: 'Capabilities', href: '/#capabilities' },
+  { label: 'Verification', href: '/#process' },
+  { label: 'Pricing & credits', href: '/pricing' },
+  { label: 'Documentation', href: '/docs' },
+];
+
+const APP_LINKS = [
+  { label: 'Passage planner', href: '/planner' },
+  { label: 'Log in', href: '/login' },
+  { label: 'Create account', href: '/signup' },
+  { label: 'Contact', href: '/contact' },
 ];
 
 const LEGAL_LINKS = [
-  { label: "Privacy Policy", href: "/privacy" },
-  { label: "Terms of Service", href: "/terms" },
-  { label: "Cookie Policy", href: "/cookies" },
+  { label: 'Privacy policy', href: '/privacy' },
+  { label: 'Terms of service', href: '/terms' },
+  { label: 'Cookie policy', href: '/cookies' },
 ];
 
 export function LandingFooter() {
   return (
     <footer
       data-testid="footer"
-      className="px-4 pt-16 pb-10 sm:px-6 lg:px-8 border-t border-white/[0.06]"
-      style={{ background: "hsl(var(--bg-deep))" }}
+      className="border-t border-border bg-background px-4 pt-16 pb-10 sm:px-6 lg:px-8 text-muted-foreground"
     >
-      <div className="mx-auto max-w-7xl">
-        <div className="grid gap-10 md:grid-cols-4 mb-14">
+      <div className="mx-auto max-w-6xl">
+        <div className="grid gap-10 md:grid-cols-4 mb-12">
           <div>
-            <div className="flex items-center gap-2.5 mb-5">
-              <div
-                className="w-9 h-9 rounded-xl flex items-center justify-center"
-                style={{
-                  background: "rgba(0,242,195,0.1)",
-                  border: "1px solid rgba(0,242,195,0.2)",
-                }}
+            <div className="flex items-center gap-2 mb-3 text-foreground">
+              <Anchor
+                className="h-[18px] w-[18px] text-primary"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              <span
+                translate="no"
+                className="font-display text-base font-semibold tracking-[-0.02em]"
               >
-                <Anchor
-                  className="h-4 w-4"
-                  style={{ color: "hsl(var(--seafoam))" }}
-                />
-              </div>
-              <span className="font-display text-lg font-bold text-white">
                 Helmwise
               </span>
             </div>
-            <p className="text-sm leading-relaxed text-white/35">
-              AI-powered passage planning for modern sailors. Navigate with
-              confidence.
+            <p className="text-sm leading-relaxed">
+              Offshore and coastal passage planning built around deterministic maritime safety
+              margins.
             </p>
           </div>
 
           <div>
-            <h4 className="text-xs font-bold uppercase tracking-widest mb-5 text-white/30">
-              Product
-            </h4>
-            <ul className="space-y-3 text-sm">
+            <h4 className="text-sm font-medium text-foreground mb-3">Platform</h4>
+            <ul className="space-y-2.5 text-sm">
               {PRODUCT_LINKS.map((item) => (
                 <li key={item.href}>
-                  <Link href={item.href} className="footer-link">
+                  <Link
+                    href={item.href}
+                    className="hover:text-foreground transition-colors duration-150"
+                  >
                     {item.label}
                   </Link>
                 </li>
@@ -63,14 +66,15 @@ export function LandingFooter() {
           </div>
 
           <div>
-            <h4 className="text-xs font-bold uppercase tracking-widest mb-5 text-white/30">
-              Company
-            </h4>
-            <ul className="space-y-3 text-sm">
-              {["About", "Blog", "Careers", "Contact"].map((item) => (
-                <li key={item}>
-                  <Link href={`/${item.toLowerCase()}`} className="footer-link">
-                    {item}
+            <h4 className="text-sm font-medium text-foreground mb-3">Account</h4>
+            <ul className="space-y-2.5 text-sm">
+              {APP_LINKS.map((item) => (
+                <li key={item.href}>
+                  <Link
+                    href={item.href}
+                    className="hover:text-foreground transition-colors duration-150"
+                  >
+                    {item.label}
                   </Link>
                 </li>
               ))}
@@ -78,13 +82,14 @@ export function LandingFooter() {
           </div>
 
           <div>
-            <h4 className="text-xs font-bold uppercase tracking-widest mb-5 text-white/30">
-              Legal
-            </h4>
-            <ul className="space-y-3 text-sm">
+            <h4 className="text-sm font-medium text-foreground mb-3">Legal</h4>
+            <ul className="space-y-2.5 text-sm">
               {LEGAL_LINKS.map((item) => (
                 <li key={item.href}>
-                  <Link href={item.href} className="footer-link">
+                  <Link
+                    href={item.href}
+                    className="hover:text-foreground transition-colors duration-150"
+                  >
                     {item.label}
                   </Link>
                 </li>
@@ -93,12 +98,15 @@ export function LandingFooter() {
           </div>
         </div>
 
-        <div className="pt-8 flex flex-col sm:flex-row items-center justify-between gap-4 border-t border-white/[0.06]">
-          <p
-            className="font-mono-data text-xs text-white/[0.22]"
-            suppressHydrationWarning
-          >
-            &copy; {new Date().getFullYear()} Helmwise. All rights reserved.
+        <div className="pt-8 border-t border-border grid gap-4 md:grid-cols-4 md:gap-10 items-baseline text-xs">
+          <p className="font-mono-data tabular-nums md:col-span-1" suppressHydrationWarning>
+            &copy; {new Date().getFullYear()} Helmwise
+          </p>
+          <p className="md:col-span-3 leading-relaxed text-pretty">
+            Decision-support tool only —{' '}
+            <strong className="font-medium text-foreground">not for primary navigation</strong>.
+            Always verify waypoints, depths, vertical datums, and hazards against official
+            hydrographic charts and Notices to Mariners (SOLAS Ch. V Reg. 34).
           </p>
         </div>
       </div>
