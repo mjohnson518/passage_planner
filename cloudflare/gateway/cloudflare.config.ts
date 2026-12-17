@@ -16,7 +16,7 @@ const orchestratorContainer = defineContainer({
   name: 'helmwise-orchestrator',
   image: {
     dockerfile: '../../orchestrator/Dockerfile',
-    context: '../..',
+    buildContext: '../..',
   },
   instanceType: 'standard-1',
   maxInstances: 4,
@@ -26,7 +26,7 @@ const frontendContainer = defineContainer({
   name: 'helmwise-frontend',
   image: {
     dockerfile: '../../frontend/Dockerfile',
-    context: '../..',
+    buildContext: '../..',
   },
   instanceType: 'basic',
   maxInstances: 4,
@@ -44,7 +44,7 @@ export default defineConfig({
         enabled: true,
       },
     },
-    triggers: [triggers.cron('0 */6 * * *')],
+    triggers: [triggers.scheduled({ schedule: '0 */6 * * *' })],
     exports: {
       OrchestratorContainer: exports.durableObject({
         storage: 'sqlite',
@@ -64,9 +64,9 @@ export default defineConfig({
         worker: 'helmwise',
         exportName: 'FrontendContainer',
       }),
-      APP_URL: 'https://helmwise.co',
-      ORCHESTRATOR_POOL_SIZE: '2',
-      FRONTEND_POOL_SIZE: '2',
+      APP_URL: bindings.text('https://helmwise.co'),
+      ORCHESTRATOR_POOL_SIZE: bindings.text('2'),
+      FRONTEND_POOL_SIZE: bindings.text('2'),
     },
   },
   containers: [orchestratorContainer, frontendContainer],

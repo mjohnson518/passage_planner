@@ -1,8 +1,15 @@
 # Frontend — multi-stage build from monorepo root
-# Stage 1: builder (installs devDeps + compiles Next.js)
-FROM node:20-alpine AS builder
+# Stage 1: builder (installs devDeps + compiles Next.js standalone)
+FROM node:22-alpine AS builder
 
 ENV NEXT_TELEMETRY_DISABLED=1
+
+ARG NEXT_PUBLIC_SUPABASE_URL=""
+ARG NEXT_PUBLIC_SUPABASE_ANON_KEY=""
+ARG NEXT_PUBLIC_APP_URL="https://helmwise.co"
+ENV NEXT_PUBLIC_SUPABASE_URL=$NEXT_PUBLIC_SUPABASE_URL
+ENV NEXT_PUBLIC_SUPABASE_ANON_KEY=$NEXT_PUBLIC_SUPABASE_ANON_KEY
+ENV NEXT_PUBLIC_APP_URL=$NEXT_PUBLIC_APP_URL
 
 WORKDIR /app
 
@@ -24,33 +31,33 @@ RUN npm ci
 # Copy root tsconfig (shared extends it)
 COPY tsconfig.json ./
 
-# Copy all source
+# Copy source
 COPY shared/ ./shared/
 COPY frontend/ ./frontend/
 
-# Build shared first, then frontend (Next.js standalone output)
+# Build shared first, then frontend (Next.js standalone output rooted at frontend/)
 RUN npm run build:shared && npm run build --workspace=passage-planner-frontend
 
-# ── Stage 2: runner (production-only) ──────────────────────────────────────
-FROM node:20-alpine AS runner
+# ── Stage 2: runner (production-only, non-root) ─────────────────────────────
+FROM node:22-alpine AS runner
 
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
+ENV HOSTNAME="0.0.0.0"
+ENV PORT="3000"
 
 WORKDIR /app
 
-# Create non-root user for security
 RUN addgroup --system --gid 1001 nodejs && \
     adduser --system --uid 1001 nextjs
 
-# Copy Next.js standalone output (includes only production deps)
+# Copy Next.js standalone output (outputFileTracingRoot = frontend/ -> server.js at root)
 COPY --from=builder --chown=nextjs:nodejs /app/frontend/.next/standalone ./
-COPY --from=builder --chown=nextjs:nodejs /app/frontend/.next/static ./frontend/.next/static
-COPY --from=builder --chown=nextjs:nodejs /app/frontend/public ./frontend/public
+COPY --from=builder --chown=nextjs:nodejs /app/frontend/.next/static ./.next/static
+COPY --from=builder --chown=nextjs:nodejs /app/frontend/public ./public
 
 USER nextjs
 
 EXPOSE 3000
 
-# Next.js standalone server
-CMD ["node", "frontend/server.js"]
+CMD ["node", "server.js"]
