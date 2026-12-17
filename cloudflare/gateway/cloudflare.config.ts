@@ -27,6 +27,15 @@ const frontendContainer = defineContainer({
   image: {
     dockerfile: '../../frontend/Dockerfile',
     buildContext: '../..',
+    buildVars: {
+      NEXT_PUBLIC_APP_URL: process.env.NEXT_PUBLIC_APP_URL || 'https://helmwise.co',
+      ...(process.env.NEXT_PUBLIC_SUPABASE_URL
+        ? { NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL }
+        : {}),
+      ...(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+        ? { NEXT_PUBLIC_SUPABASE_ANON_KEY: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY }
+        : {}),
+    },
   },
   instanceType: 'basic',
   maxInstances: 4,

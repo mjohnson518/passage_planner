@@ -1,25 +1,31 @@
-# Minimal dockerignore - include everything needed for ts-node
+# Exclude all node_modules, evicted/nosync leftovers, and broken symlinks anywhere in the monorepo
+**/node_modules
+**/node_modules*
+**/.node_modules-*
+node_modules.old-evicted
 
-# node_modules will be reinstalled
-node_modules/
+# Build & runtime caches
+**/.next
+**/.swc
+**/.cloudflare
+**/dist
+**/coverage
+**/analyze
 
-# Build outputs not needed for ts-node
-.next/
+# Git & editor files
+.git
+.vscode
+.idea
+.agents
+.mcp.json
 
-# Git
-.git/
-
-# Documentation  
+# Docs, logs & iCloud stubs
 *.md
+**/*.log
+**/*.icloud
 
-# IDE
-.vscode/
-.idea/
-
-# Logs
-*.log
-
-# Environment files (use Railway env vars)
+# Local environment & secret files (injected at runtime via Cloudflare secrets)
 .env
-.env.local
-.env.*.local
+**/.env
+**/.env.*
+!.env.example
