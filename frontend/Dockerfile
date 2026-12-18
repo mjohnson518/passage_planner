@@ -51,13 +51,16 @@ WORKDIR /app
 RUN addgroup --system --gid 1001 nodejs && \
     adduser --system --uid 1001 nextjs
 
-# Copy Next.js standalone output (outputFileTracingRoot = frontend/ -> server.js at root)
+# Copy Next.js standalone output (outputFileTracingRoot = monorepo root -> traces hoisted node_modules)
 COPY --from=builder --chown=nextjs:nodejs /app/frontend/.next/standalone ./
-COPY --from=builder --chown=nextjs:nodejs /app/frontend/.next/static ./.next/static
-COPY --from=builder --chown=nextjs:nodejs /app/frontend/public ./public
+COPY --from=builder --chown=nextjs:nodejs /app/frontend/.next/static ./frontend/.next/static
+COPY --from=builder --chown=nextjs:nodejs /app/frontend/public ./frontend/public
+
+# Fail-fast verify critical Next.js runtime module resolves before shipping container
+RUN node -e "require.resolve('styled-jsx/package.json', { paths: ['/app/frontend', '/app'] })"
 
 USER nextjs
 
 EXPOSE 3000
 
-CMD ["node", "server.js"]
+CMD ["node", "frontend/server.js"]

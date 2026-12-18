@@ -5,7 +5,7 @@ const withBundleAnalyzer =
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   output: 'standalone',
-  outputFileTracingRoot: __dirname,
+  outputFileTracingRoot: path.join(__dirname, '..'),
   reactStrictMode: true,
 
   typescript: {

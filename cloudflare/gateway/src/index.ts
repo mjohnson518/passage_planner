@@ -197,7 +197,29 @@ abstract class ManagedHttpContainer extends DurableObject<GatewayEnv> {
     await this.ensureReady();
     const container = this.ctx.container!;
     await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
-    return container.getTcpPort(this.port).fetch(request);
+
+    // Cloudflare Containers tcpPort.fetch() requires plain http:// URLs
+    // (TLS is terminated at the edge; internal container transport is already isolated).
+    const incomingUrl = new URL(request.url);
+    const forwardUrl = new URL(request.url);
+    forwardUrl.protocol = 'http:';
+
+    const headers = new Headers(request.headers);
+    if (!headers.has('x-forwarded-proto')) {
+      headers.set('x-forwarded-proto', incomingUrl.protocol.replace(':', ''));
+    }
+    if (!headers.has('x-forwarded-host')) {
+      headers.set('x-forwarded-host', incomingUrl.host);
+    }
+
+    const forwardRequest = new Request(forwardUrl.toString(), {
+      method: request.method,
+      headers,
+      body: request.method === 'GET' || request.method === 'HEAD' ? undefined : request.body,
+      redirect: 'manual',
+    });
+
+    return container.getTcpPort(this.port).fetch(forwardRequest);
   }
 }
 
@@ -272,28 +294,50 @@ function pickShard(poolSizeRaw: string | undefined, request: Request): string {
   // Keep WebSockets and webhooks pinned to primary instance-0; distribute HTTP
   // requests across warm container instances.
   if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
-    return 'instance-0';
+    return 'v2-instance-0';
   }
   const cfRay = request.headers.get('cf-ray') || '';
   const hash = cfRay.split('').reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) >>> 0, 0);
-  return `instance-${hash % poolSize}`;
+  return `v2-instance-${hash % poolSize}`;
+}
+
+function toInternalHttpRequest(request: Request): Request {
+  const incomingUrl = new URL(request.url);
+  const forwardUrl = new URL(request.url);
+  forwardUrl.protocol = 'http:';
+
+  const headers = new Headers(request.headers);
+  if (!headers.has('x-forwarded-proto')) {
+    headers.set('x-forwarded-proto', incomingUrl.protocol.replace(':', ''));
+  }
+  if (!headers.has('x-forwarded-host')) {
+    headers.set('x-forwarded-host', incomingUrl.host);
+  }
+
+  return new Request(forwardUrl.toString(), {
+    method: request.method,
+    headers,
+    body: request.method === 'GET' || request.method === 'HEAD' ? undefined : request.body,
+    redirect: 'manual',
+  });
 }
 
 export default {
   async fetch(request: Request, env: GatewayEnv): Promise<Response> {
     const url = new URL(request.url);
+    const forwarded = toInternalHttpRequest(request);
 
     // Route API, AI multi-agent endpoints, WebSockets & health checks straight to Orchestrator
     if (isOrchestratorPath(url.pathname)) {
       const shard = pickShard(env.ORCHESTRATOR_POOL_SIZE, request);
       const stub = env.ORCHESTRATOR_CONTAINER.getByName(shard);
-      return stub.fetch(request);
+      return stub.fetch(forwarded);
     }
 
     // Route web application & SSR pages to Next.js 15 Frontend container
     const shard = pickShard(env.FRONTEND_POOL_SIZE, request);
     const stub = env.FRONTEND_CONTAINER.getByName(shard);
-    return stub.fetch(request);
+    return stub.fetch(forwarded);
   },
 
   async scheduled(
@@ -303,8 +347,8 @@ export default {
   ): Promise<void> {
     // Keep primary orchestrator warm and verify safety/data health every 6 hours
     ctx.waitUntil(
-      env.ORCHESTRATOR_CONTAINER.getByName('instance-0')
-        .fetch(new Request('https://helmwise.co/health'))
+      env.ORCHESTRATOR_CONTAINER.getByName('v2-instance-0')
+        .fetch(new Request('http://helmwise.co/health'))
         .then((res) => res.body?.cancel())
         .catch((err) => {
           console.error(JSON.stringify({ event: 'scheduled_health_failed', error: String(err) }));

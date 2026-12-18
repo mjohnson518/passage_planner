@@ -1,31 +1,43 @@
-import { Resend } from "resend";
-import { createClient } from "@supabase/supabase-js";
-import pino from "pino";
-import { loggerRedactOptions } from "@passage-planner/shared";
+import { Resend } from 'resend';
+import { createClient } from '@supabase/supabase-js';
+import pino from 'pino';
+import { loggerRedactOptions } from '@passage-planner/shared';
 
-const resend = new Resend(process.env.RESEND_API_KEY);
 const logger = pino({
-  level: process.env.LOG_LEVEL || "info",
+  level: process.env.LOG_LEVEL || 'info',
   ...loggerRedactOptions,
 });
+const resend: Resend = process.env.RESEND_API_KEY
+  ? new Resend(process.env.RESEND_API_KEY)
+  : ({
+      emails: {
+        send: async (opts: { to?: unknown; subject?: unknown }) => {
+          logger.warn(
+            { to: opts?.to, subject: opts?.subject },
+            'RESEND_API_KEY not configured — skipping outbound email',
+          );
+          return { data: null, error: null };
+        },
+      },
+    } as unknown as Resend);
 
 export class EmailService {
   private supabase: any;
   private from: string;
 
   constructor() {
-    this.supabase = createClient(
-      process.env.SUPABASE_URL!,
-      process.env.SUPABASE_SERVICE_KEY!,
-    );
-    this.from = process.env.EMAIL_FROM || "Helmwise <noreply@helmwise.co>";
+    this.supabase =
+      process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_KEY
+        ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY)
+        : null;
+    this.from = process.env.EMAIL_FROM || 'Helmwise <noreply@helmwise.co>';
   }
 
   /**
    * CAN-SPAM compliant unsubscribe footer — required for all commercial emails
    */
   private getUnsubscribeFooter(email: string): string {
-    const appUrl = process.env.NEXT_PUBLIC_APP_URL || "https://helmwise.co";
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://helmwise.co';
     const unsubUrl = `${appUrl}/unsubscribe?email=${encodeURIComponent(email)}`;
     return `
       <div style="padding: 16px; text-align: center; color: #94a3b8; font-size: 12px; border-top: 1px solid #e2e8f0; margin-top: 24px;">
@@ -38,30 +50,24 @@ export class EmailService {
     `;
   }
 
-  async sendWelcomeEmail(
-    userId: string,
-    email: string,
-    userName?: string,
-  ): Promise<void> {
+  async sendWelcomeEmail(userId: string, email: string, userName?: string): Promise<void> {
     try {
-      const unsubUrl = `${process.env.NEXT_PUBLIC_APP_URL || "https://helmwise.co"}/unsubscribe?email=${encodeURIComponent(email)}`;
+      const unsubUrl = `${process.env.NEXT_PUBLIC_APP_URL || 'https://helmwise.co'}/unsubscribe?email=${encodeURIComponent(email)}`;
       await resend.emails.send({
         from: this.from,
         to: email,
-        subject: "Welcome to Helmwise!",
-        html:
-          this.getWelcomeEmailHtml(userName || "Captain") +
-          this.getUnsubscribeFooter(email),
+        subject: 'Welcome to Helmwise!',
+        html: this.getWelcomeEmailHtml(userName || 'Captain') + this.getUnsubscribeFooter(email),
         headers: {
-          "List-Unsubscribe": `<${unsubUrl}>`,
-          "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+          'List-Unsubscribe': `<${unsubUrl}>`,
+          'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
         },
       });
 
       // Log email sent
-      await this.logEmailSent(userId, "welcome", email);
+      await this.logEmailSent(userId, 'welcome', email);
     } catch (error) {
-      logger.error({ error, userId, email }, "Failed to send welcome email");
+      logger.error({ error, userId, email }, 'Failed to send welcome email');
       throw error;
     }
   }
@@ -70,39 +76,31 @@ export class EmailService {
     try {
       // Get users whose trials are ending in 3 days
       const { data: users, error } = await this.supabase
-        .from("profiles")
-        .select("id, email, created_at")
-        .eq("subscription_tier", "free")
-        .lte(
-          "created_at",
-          new Date(Date.now() - 11 * 24 * 60 * 60 * 1000).toISOString(),
-        ) // 11 days ago
-        .gte(
-          "created_at",
-          new Date(Date.now() - 12 * 24 * 60 * 60 * 1000).toISOString(),
-        ); // 12 days ago
+        .from('profiles')
+        .select('id, email, created_at')
+        .eq('subscription_tier', 'free')
+        .lte('created_at', new Date(Date.now() - 11 * 24 * 60 * 60 * 1000).toISOString()) // 11 days ago
+        .gte('created_at', new Date(Date.now() - 12 * 24 * 60 * 60 * 1000).toISOString()); // 12 days ago
 
       if (error) throw error;
 
       for (const user of users || []) {
-        const unsubUrl = `${process.env.NEXT_PUBLIC_APP_URL || "https://helmwise.co"}/unsubscribe?email=${encodeURIComponent(user.email)}`;
+        const unsubUrl = `${process.env.NEXT_PUBLIC_APP_URL || 'https://helmwise.co'}/unsubscribe?email=${encodeURIComponent(user.email)}`;
         await resend.emails.send({
           from: this.from,
           to: user.email,
-          subject: "Your Helmwise trial ends in 3 days",
-          html:
-            this.getTrialEndingEmailHtml(3) +
-            this.getUnsubscribeFooter(user.email),
+          subject: 'Your Helmwise trial ends in 3 days',
+          html: this.getTrialEndingEmailHtml(3) + this.getUnsubscribeFooter(user.email),
           headers: {
-            "List-Unsubscribe": `<${unsubUrl}>`,
-            "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+            'List-Unsubscribe': `<${unsubUrl}>`,
+            'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
           },
         });
 
-        await this.logEmailSent(user.id, "trial_ending", user.email);
+        await this.logEmailSent(user.id, 'trial_ending', user.email);
       }
     } catch (error) {
-      logger.error({ error }, "Failed to send trial ending reminders");
+      logger.error({ error }, 'Failed to send trial ending reminders');
       throw error;
     }
   }
@@ -111,14 +109,14 @@ export class EmailService {
     try {
       const lastMonth = new Date();
       lastMonth.setMonth(lastMonth.getMonth() - 1);
-      const monthName = lastMonth.toLocaleString("en-US", { month: "long" });
+      const monthName = lastMonth.toLocaleString('en-US', { month: 'long' });
       const year = lastMonth.getFullYear();
 
       // Get all active users
       const { data: users, error: usersError } = await this.supabase
-        .from("profiles")
-        .select("id, email")
-        .neq("subscription_status", "canceled");
+        .from('profiles')
+        .select('id, email')
+        .neq('subscription_status', 'canceled');
 
       if (usersError) throw usersError;
 
@@ -127,7 +125,7 @@ export class EmailService {
         const stats = await this.getUserMonthlyStats(user.id, lastMonth);
 
         if (stats.passagesPlanned > 0) {
-          const unsubUrl = `${process.env.NEXT_PUBLIC_APP_URL || "https://helmwise.co"}/unsubscribe?email=${encodeURIComponent(user.email)}`;
+          const unsubUrl = `${process.env.NEXT_PUBLIC_APP_URL || 'https://helmwise.co'}/unsubscribe?email=${encodeURIComponent(user.email)}`;
           await resend.emails.send({
             from: this.from,
             to: user.email,
@@ -136,16 +134,16 @@ export class EmailService {
               this.getUsageReportEmailHtml(monthName, year, stats) +
               this.getUnsubscribeFooter(user.email),
             headers: {
-              "List-Unsubscribe": `<${unsubUrl}>`,
-              "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+              'List-Unsubscribe': `<${unsubUrl}>`,
+              'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
             },
           });
 
-          await this.logEmailSent(user.id, "usage_report", user.email);
+          await this.logEmailSent(user.id, 'usage_report', user.email);
         }
       }
     } catch (error) {
-      logger.error({ error }, "Failed to send monthly usage reports");
+      logger.error({ error }, 'Failed to send monthly usage reports');
       throw error;
     }
   }
@@ -154,29 +152,25 @@ export class EmailService {
     userId: string,
     email: string,
     userName: string,
-    tier: "premium" | "pro",
+    tier: 'premium' | 'pro',
   ): Promise<void> {
     try {
-      const unsubUrl = `${process.env.NEXT_PUBLIC_APP_URL || "https://helmwise.co"}/unsubscribe?email=${encodeURIComponent(email)}`;
+      const unsubUrl = `${process.env.NEXT_PUBLIC_APP_URL || 'https://helmwise.co'}/unsubscribe?email=${encodeURIComponent(email)}`;
       await resend.emails.send({
         from: this.from,
         to: email,
-        subject: `Welcome to Helmwise ${tier === "premium" ? "Premium" : "Pro"}!`,
+        subject: `Welcome to Helmwise ${tier === 'premium' ? 'Premium' : 'Pro'}!`,
         html:
-          this.getSubscriptionConfirmationHtml(userName, tier) +
-          this.getUnsubscribeFooter(email),
+          this.getSubscriptionConfirmationHtml(userName, tier) + this.getUnsubscribeFooter(email),
         headers: {
-          "List-Unsubscribe": `<${unsubUrl}>`,
-          "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+          'List-Unsubscribe': `<${unsubUrl}>`,
+          'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
         },
       });
 
-      await this.logEmailSent(userId, "subscription_confirmation", email);
+      await this.logEmailSent(userId, 'subscription_confirmation', email);
     } catch (error) {
-      logger.error(
-        { error, userId, tier },
-        "Failed to send subscription confirmation",
-      );
+      logger.error({ error, userId, tier }, 'Failed to send subscription confirmation');
       throw error;
     }
   }
@@ -188,26 +182,23 @@ export class EmailService {
     endDate: Date,
   ): Promise<void> {
     try {
-      const unsubUrl = `${process.env.NEXT_PUBLIC_APP_URL || "https://helmwise.co"}/unsubscribe?email=${encodeURIComponent(email)}`;
+      const unsubUrl = `${process.env.NEXT_PUBLIC_APP_URL || 'https://helmwise.co'}/unsubscribe?email=${encodeURIComponent(email)}`;
       await resend.emails.send({
         from: this.from,
         to: email,
-        subject: "Your Helmwise subscription has been cancelled",
+        subject: 'Your Helmwise subscription has been cancelled',
         html:
           this.getCancellationConfirmationHtml(userName, endDate) +
           this.getUnsubscribeFooter(email),
         headers: {
-          "List-Unsubscribe": `<${unsubUrl}>`,
-          "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+          'List-Unsubscribe': `<${unsubUrl}>`,
+          'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
         },
       });
 
-      await this.logEmailSent(userId, "cancellation_confirmation", email);
+      await this.logEmailSent(userId, 'cancellation_confirmation', email);
     } catch (error) {
-      logger.error(
-        { error, userId },
-        "Failed to send cancellation confirmation",
-      );
+      logger.error({ error, userId }, 'Failed to send cancellation confirmation');
       throw error;
     }
   }
@@ -219,30 +210,24 @@ export class EmailService {
    * FK would dangle), and all errors are swallowed so a Resend outage can
    * never block the user's right to erasure.
    */
-  async sendAccountDeletionReceipt(
-    email: string,
-    deletedAt: Date,
-  ): Promise<void> {
+  async sendAccountDeletionReceipt(email: string, deletedAt: Date): Promise<void> {
     try {
       await resend.emails.send({
         from: this.from,
         to: email,
-        subject: "Your Helmwise account has been deleted",
+        subject: 'Your Helmwise account has been deleted',
         html: this.getAccountDeletionReceiptHtml(deletedAt),
       });
-      logger.info(
-        { email, deletedAt: deletedAt.toISOString() },
-        "Account deletion receipt sent",
-      );
+      logger.info({ email, deletedAt: deletedAt.toISOString() }, 'Account deletion receipt sent');
     } catch (error) {
       // Swallow — deletion already succeeded; the receipt is a courtesy.
-      logger.error({ error, email }, "Failed to send account deletion receipt");
+      logger.error({ error, email }, 'Failed to send account deletion receipt');
     }
   }
 
   private getAccountDeletionReceiptHtml(deletedAt: Date): string {
     const formatted = deletedAt.toUTCString();
-    const appUrl = process.env.NEXT_PUBLIC_APP_URL || "https://helmwise.co";
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://helmwise.co';
     return `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto; color: #1e293b;">
         <h1 style="font-size: 24px; margin-top: 0;">Account deletion confirmed</h1>
@@ -293,23 +278,14 @@ export class EmailService {
         from: this.from,
         to: inviteeEmail,
         subject: `You've been invited to join ${fleetName} on Helmwise`,
-        html: this.getFleetInvitationHtml(
-          inviteeName,
-          fleetName,
-          inviterName,
-          role,
-          acceptUrl,
-        ),
+        html: this.getFleetInvitationHtml(inviteeName, fleetName, inviterName, role, acceptUrl),
       });
 
-      logger.info(
-        { email: inviteeEmail, fleetName, inviterName },
-        "Fleet invitation email sent",
-      );
+      logger.info({ email: inviteeEmail, fleetName, inviterName }, 'Fleet invitation email sent');
     } catch (error) {
       logger.error(
         { error, email: inviteeEmail, fleetName },
-        "Failed to send fleet invitation email",
+        'Failed to send fleet invitation email',
       );
       throw error;
     }
@@ -323,13 +299,13 @@ export class EmailService {
     acceptUrl: string,
   ): string {
     const roleLabel =
-      role === "admin"
-        ? "Administrator"
-        : role === "captain"
-          ? "Captain"
-          : role === "crew"
-            ? "Crew Member"
-            : "Viewer";
+      role === 'admin'
+        ? 'Administrator'
+        : role === 'captain'
+          ? 'Captain'
+          : role === 'crew'
+            ? 'Crew Member'
+            : 'Viewer';
 
     return `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto;">
@@ -365,30 +341,23 @@ export class EmailService {
     const endOfMonth = new Date(month.getFullYear(), month.getMonth() + 1, 0);
 
     const { data: passages, error } = await this.supabase
-      .from("passages")
-      .select("*")
-      .eq("user_id", userId)
-      .gte("created_at", startOfMonth.toISOString())
-      .lte("created_at", endOfMonth.toISOString());
+      .from('passages')
+      .select('*')
+      .eq('user_id', userId)
+      .gte('created_at', startOfMonth.toISOString())
+      .lte('created_at', endOfMonth.toISOString());
 
     if (error) throw error;
 
     const stats = {
       passagesPlanned: passages?.length || 0,
-      totalDistance:
-        passages?.reduce(
-          (sum: number, p: any) => sum + (p.distance_nm || 0),
-          0,
-        ) || 0,
-      portsVisited: new Set(
-        passages?.flatMap((p: any) => [p.start_port, p.end_port]) || [],
-      ).size,
+      totalDistance: passages?.reduce((sum: number, p: any) => sum + (p.distance_nm || 0), 0) || 0,
+      portsVisited: new Set(passages?.flatMap((p: any) => [p.start_port, p.end_port]) || []).size,
       hoursAtSea:
         passages?.reduce((sum: number, p: any) => {
           if (p.departure_time && p.arrival_time) {
             const hours =
-              (new Date(p.arrival_time).getTime() -
-                new Date(p.departure_time).getTime()) /
+              (new Date(p.arrival_time).getTime() - new Date(p.departure_time).getTime()) /
               (1000 * 60 * 60);
             return sum + hours;
           }
@@ -399,25 +368,21 @@ export class EmailService {
     return stats;
   }
 
-  private async logEmailSent(
-    userId: string,
-    type: string,
-    recipient: string,
-  ): Promise<void> {
+  private async logEmailSent(userId: string, type: string, recipient: string): Promise<void> {
     try {
       // supabase-js .insert() does not throw — it resolves with { error }.
       // Inspect it explicitly so audit-log failures are not silently discarded.
-      const { error } = await this.supabase.from("email_logs").insert({
+      const { error } = await this.supabase.from('email_logs').insert({
         user_id: userId,
         type,
         recipient,
         sent_at: new Date().toISOString(),
       });
       if (error) {
-        logger.error({ error, userId, type }, "Failed to log email");
+        logger.error({ error, userId, type }, 'Failed to log email');
       }
     } catch (error) {
-      logger.error({ error, userId, type }, "Failed to log email");
+      logger.error({ error, userId, type }, 'Failed to log email');
     }
   }
 
@@ -426,16 +391,14 @@ export class EmailService {
    * Returns the number of rows deleted (0 on error/none).
    */
   async cleanupOldEmailLogs(retentionDays = 90): Promise<number> {
-    const cutoff = new Date(
-      Date.now() - retentionDays * 24 * 60 * 60 * 1000,
-    ).toISOString();
+    const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
     const { data, error } = await this.supabase
-      .from("email_logs")
+      .from('email_logs')
       .delete()
-      .lt("sent_at", cutoff)
-      .select("id");
+      .lt('sent_at', cutoff)
+      .select('id');
     if (error) {
-      logger.error({ error, retentionDays }, "Failed to delete old email logs");
+      logger.error({ error, retentionDays }, 'Failed to delete old email logs');
       throw error;
     }
     return Array.isArray(data) ? data.length : 0;
@@ -477,11 +440,7 @@ export class EmailService {
     `;
   }
 
-  private getUsageReportEmailHtml(
-    month: string,
-    year: number,
-    stats: any,
-  ): string {
+  private getUsageReportEmailHtml(month: string, year: number, stats: any): string {
     return `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto;">
         <h1 style="color: #1e293b; font-size: 32px; text-align: center;">Your ${month} sailing summary</h1>
@@ -504,11 +463,8 @@ export class EmailService {
     `;
   }
 
-  private getSubscriptionConfirmationHtml(
-    userName: string,
-    tier: "premium" | "pro",
-  ): string {
-    const planName = tier === "premium" ? "Premium" : "Pro";
+  private getSubscriptionConfirmationHtml(userName: string, tier: 'premium' | 'pro'): string {
+    const planName = tier === 'premium' ? 'Premium' : 'Pro';
     return `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto;">
         <h1 style="color: #1e293b; font-size: 24px;">Welcome to ${planName}, ${userName}!</h1>
@@ -524,14 +480,11 @@ export class EmailService {
     `;
   }
 
-  private getCancellationConfirmationHtml(
-    userName: string,
-    endDate: Date,
-  ): string {
-    const formattedDate = endDate.toLocaleDateString("en-US", {
-      year: "numeric",
-      month: "long",
-      day: "numeric",
+  private getCancellationConfirmationHtml(userName: string, endDate: Date): string {
+    const formattedDate = endDate.toLocaleDateString('en-US', {
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
     });
 
     return `
@@ -593,7 +546,7 @@ export class EmailService {
         <p>Fair winds,<br/>Helmwise</p>
         <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 24px 0;"/>
         <p style="font-size: 12px; color: #94a3b8;">
-          This message was sent at the request of ${senderName} (${senderName ? "the person planning the passage" : "the operator"}).
+          This message was sent at the request of ${senderName} (${senderName ? 'the person planning the passage' : 'the operator'}).
           Helmwise (helmwise.co) is a maritime passage planning tool — not a registered SAR service.
         </p>
       </div>
@@ -605,7 +558,7 @@ export class EmailService {
       html,
       attachments: [
         {
-          filename: `float-plan-${vesselName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}.pdf`,
+          filename: `float-plan-${vesselName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.pdf`,
           content: pdfBuffer,
         },
       ],
@@ -613,11 +566,8 @@ export class EmailService {
     const id =
       (result as unknown as { data?: { id?: string } }).data?.id ??
       (result as unknown as { id?: string }).id ??
-      "unknown";
-    logger.info(
-      { to, vesselName, resendId: id },
-      "Float plan email dispatched",
-    );
+      'unknown';
+    logger.info({ to, vesselName, resendId: id }, 'Float plan email dispatched');
     return { id };
   }
 
@@ -638,11 +588,7 @@ export class EmailService {
     replanUrl: string;
   }): Promise<void> {
     const statusColor =
-      args.newStatus === "NO-GO"
-        ? "#dc2626"
-        : args.newStatus === "CAUTION"
-          ? "#f59e0b"
-          : "#16a34a";
+      args.newStatus === 'NO-GO' ? '#dc2626' : args.newStatus === 'CAUTION' ? '#f59e0b' : '#16a34a';
     const html = `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto;">
         <p>Hi ${args.recipientName},</p>
@@ -658,16 +604,16 @@ export class EmailService {
           args.topContributors.length > 0
             ? `<p style="font-size: 14px;"><strong>What changed:</strong></p>
                <ul style="font-size: 14px; line-height: 1.6;">
-                 ${args.topContributors.map((c) => `<li>${c}</li>`).join("\n")}
+                 ${args.topContributors.map((c) => `<li>${c}</li>`).join('\n')}
                </ul>`
-            : ""
+            : ''
         }
         <p style="margin: 24px 0;">
           <a href="${args.replanUrl}" style="display: inline-block; padding: 10px 20px; background: #0ea5e9; color: white; text-decoration: none; border-radius: 6px; font-weight: 600;">Re-plan now</a>
         </p>
         <p style="font-size: 12px; color: #94a3b8; margin-top: 24px;">
           This alert was triggered because your saved passage departs in the next 72 hours and the forecast worsened by 10 or more risk points.
-          Manage notification preferences at <a href="${args.replanUrl.replace("/planner", "/account/notifications")}" style="color: #64748b;">account/notifications</a>.
+          Manage notification preferences at <a href="${args.replanUrl.replace('/planner', '/account/notifications')}" style="color: #64748b;">account/notifications</a>.
         </p>
       </div>
     `;
@@ -679,7 +625,7 @@ export class EmailService {
     });
     logger.info(
       { to: args.to, vesselName: args.vesselName, scoreDrop: args.scoreDrop },
-      "Weather drift alert email sent",
+      'Weather drift alert email sent',
     );
   }
 
@@ -715,10 +661,10 @@ export class EmailService {
               (i) =>
                 `<li><strong>${escapeHtml(i.itemName)}</strong> — ${escapeHtml(i.reason)}</li>`,
             )
-            .join("\n")}
+            .join('\n')}
         </ul>`,
       )
-      .join("\n");
+      .join('\n');
 
     const totalCount = args.items.length;
     const subject =
@@ -736,7 +682,7 @@ export class EmailService {
         </p>
         <p style="font-size: 12px; color: #94a3b8; margin-top: 24px;">
           You're getting this because you've tracked these items in Helmwise. We send maintenance reminders at most once per week.
-          Manage notification preferences at <a href="${args.manageUrl.replace("/account/vessels", "/account/notifications")}" style="color: #64748b;">account/notifications</a>.
+          Manage notification preferences at <a href="${args.manageUrl.replace('/account/vessels', '/account/notifications')}" style="color: #64748b;">account/notifications</a>.
         </p>
       </div>
     `;
@@ -746,19 +692,16 @@ export class EmailService {
       subject,
       html,
     });
-    logger.info(
-      { to: args.to, itemCount: totalCount },
-      "Maintenance due alert email sent",
-    );
+    logger.info({ to: args.to, itemCount: totalCount }, 'Maintenance due alert email sent');
   }
 }
 
 function escapeHtml(text: string): string {
   return String(text)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
 // Export singleton instance

@@ -54,9 +54,10 @@ COPY agents/safety/package*.json ./agents/safety/
 COPY agents/port/package*.json ./agents/port/
 COPY frontend/package*.json ./frontend/
 
-# Install production dependencies for backend workspaces only (excludes frontend/Next.js/SWC
+# Install production dependencies for root + backend workspaces only (excludes frontend/Next.js/SWC
 # so the Cloudflare Container image stays slim and pushes cleanly without registry timeouts).
 RUN npm ci --omit=dev --ignore-scripts \
+    --include-workspace-root \
     --workspace=@passage-planner/shared \
     --workspace=@passage-planner/orchestrator \
     --workspace=@passage-planner/base-agent \
@@ -72,10 +73,24 @@ COPY --from=builder --chown=helmwise:nodejs /app/shared/dist ./shared/dist
 COPY --from=builder --chown=helmwise:nodejs /app/orchestrator/dist ./orchestrator/dist
 COPY --from=builder --chown=helmwise:nodejs /app/agents ./agents
 
-# Verify maritime nav-grid exists in final runner image
-RUN test -s /app/agents/route/src/data/nav-grid-v1.bin && test -s /app/agents/route/src/data/nav-grid-v1.meta.json
+# Ensure workspace symlinks & read permissions for non-root helmwise user (macOS iCloud copies 0600 files),
+# then fail-fast verify nav-grid + @passage-planner/shared resolution as the runtime user!
+RUN mkdir -p /app/node_modules/@passage-planner && \
+    ln -sfn /app/shared /app/node_modules/@passage-planner/shared && \
+    ln -sfn /app/agents/base /app/node_modules/@passage-planner/base-agent && \
+    ln -sfn /app/agents/weather /app/node_modules/@passage-planner/weather-agent && \
+    ln -sfn /app/agents/tidal /app/node_modules/@passage-planner/tidal-agent && \
+    ln -sfn /app/agents/route /app/node_modules/@passage-planner/route-agent && \
+    ln -sfn /app/agents/safety /app/node_modules/@passage-planner/safety-agent && \
+    ln -sfn /app/agents/port /app/node_modules/@passage-planner/port-agent && \
+    chmod -R a+rX /app/package.json /app/shared /app/orchestrator /app/agents && \
+    test -s /app/agents/route/src/data/nav-grid-v1.bin && \
+    test -s /app/agents/route/src/data/nav-grid-v1.meta.json
 
 USER helmwise
+
+# Fail-fast verify runtime user can load @passage-planner/shared (and all its runtime deps like stripe)
+RUN node -e "require('@passage-planner/shared'); console.log('shared loaded OK')"
 
 EXPOSE 8080
 
