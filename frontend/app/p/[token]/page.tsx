@@ -1,6 +1,6 @@
-import type { Metadata } from "next";
-import Link from "next/link";
-import { Anchor, MapPin, Navigation, Wind } from "lucide-react";
+import type { Metadata } from 'next';
+import Link from 'next/link';
+import { Anchor, MapPin, Navigation, Wind } from 'lucide-react';
 
 interface SharePayload {
   vessel: {
@@ -35,23 +35,20 @@ interface SharePayload {
 // don't show up in Google and so clicks from the share page to third-party
 // sites don't leak the token via Referer.
 export const metadata: Metadata = {
-  title: "Shared Passage · Helmwise",
-  description: "A passage plan shared via Helmwise.",
+  title: 'Shared Passage · Helmwise',
+  description: 'A passage plan shared via Helmwise.',
   robots: { index: false, follow: false, nocache: true },
-  referrer: "no-referrer",
+  referrer: 'no-referrer',
 };
 
 async function loadShare(token: string): Promise<SharePayload | null> {
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080";
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080';
   try {
-    const res = await fetch(
-      `${apiUrl}/api/share/${encodeURIComponent(token)}`,
-      {
-        // The public read endpoint allows brief caching server-side; on the
-        // SSR side we always want fresh data so view counts are accurate.
-        cache: "no-store",
-      },
-    );
+    const res = await fetch(`${apiUrl}/api/share/${encodeURIComponent(token)}`, {
+      // The public read endpoint allows brief caching server-side; on the
+      // SSR side we always want fresh data so view counts are accurate.
+      cache: 'no-store',
+    });
     if (!res.ok) return null;
     return (await res.json()) as SharePayload;
   } catch {
@@ -60,7 +57,7 @@ async function loadShare(token: string): Promise<SharePayload | null> {
 }
 
 function formatDateTime(iso?: string): string {
-  if (!iso) return "—";
+  if (!iso) return '—';
   try {
     return new Date(iso).toUTCString();
   } catch {
@@ -71,9 +68,10 @@ function formatDateTime(iso?: string): string {
 export default async function SharedPassagePage({
   params,
 }: {
-  params: { token: string };
+  params: Promise<{ token: string }>;
 }) {
-  const payload = await loadShare(params.token);
+  const { token } = await params;
+  const payload = await loadShare(token);
 
   if (!payload) {
     return (
@@ -84,13 +82,10 @@ export default async function SharedPassagePage({
           </div>
           <h1 className="font-display text-3xl">Share link not found</h1>
           <p className="text-muted-foreground">
-            This passage share link has expired, been revoked, or never existed.
-            Ask the sender for an updated link.
+            This passage share link has expired, been revoked, or never existed. Ask the sender for
+            an updated link.
           </p>
-          <Link
-            href="/"
-            className="inline-block text-sm text-primary hover:underline"
-          >
+          <Link href="/" className="inline-block text-sm text-primary hover:underline">
             Visit Helmwise →
           </Link>
         </div>
@@ -99,10 +94,7 @@ export default async function SharedPassagePage({
   }
 
   const { vessel, passage, route, weather_summary, shared_by } = payload;
-  const distance =
-    passage.distance_nm !== undefined
-      ? `${passage.distance_nm.toFixed(1)} nm`
-      : "—";
+  const distance = passage.distance_nm !== undefined ? `${passage.distance_nm.toFixed(1)} nm` : '—';
 
   return (
     <main className="min-h-screen bg-background">
@@ -123,17 +115,11 @@ export default async function SharedPassagePage({
 
       <div className="mx-auto max-w-3xl px-6 py-10 space-y-8">
         <section>
-          <h1 className="font-display text-3xl mb-1">
-            {vessel.name ?? "Vessel"}
-          </h1>
+          <h1 className="font-display text-3xl mb-1">{vessel.name ?? 'Vessel'}</h1>
           <p className="text-muted-foreground">
-            {[
-              vessel.type,
-              vessel.length_ft && `${vessel.length_ft} ft`,
-              vessel.color,
-            ]
+            {[vessel.type, vessel.length_ft && `${vessel.length_ft} ft`, vessel.color]
               .filter(Boolean)
-              .join(" · ") || "Vessel details unavailable"}
+              .join(' · ') || 'Vessel details unavailable'}
           </p>
         </section>
 
@@ -142,22 +128,17 @@ export default async function SharedPassagePage({
             <Navigation className="h-5 w-5 text-primary mt-1 flex-shrink-0" />
             <div>
               <h2 className="font-display text-xl">
-                {passage.departure_port ?? "—"} →{" "}
-                {passage.destination_port ?? "—"}
+                {passage.departure_port ?? '—'} → {passage.destination_port ?? '—'}
               </h2>
               {passage.name && (
-                <p className="text-sm text-muted-foreground mt-0.5">
-                  {passage.name}
-                </p>
+                <p className="text-sm text-muted-foreground mt-0.5">{passage.name}</p>
               )}
             </div>
           </div>
           <dl className="grid sm:grid-cols-2 gap-x-6 gap-y-2 text-sm">
             <div>
               <dt className="text-muted-foreground">Departure</dt>
-              <dd className="font-medium">
-                {formatDateTime(passage.departure_time)}
-              </dd>
+              <dd className="font-medium">{formatDateTime(passage.departure_time)}</dd>
             </div>
             <div>
               <dt className="text-muted-foreground">ETA</dt>
@@ -185,13 +166,11 @@ export default async function SharedPassagePage({
             <ol className="space-y-2 text-sm">
               {route.waypoints.map((wp, i) => (
                 <li
-                  key={`${wp.name ?? ""}:${wp.lat ?? ""},${wp.lon ?? ""}`}
+                  key={`${wp.name ?? ''}:${wp.lat ?? ''},${wp.lon ?? ''}`}
                   className="flex items-start justify-between gap-4 border-t border-border pt-2 first:border-t-0 first:pt-0"
                 >
                   <div className="min-w-0">
-                    <p className="font-medium truncate">
-                      {wp.name ?? `Waypoint ${i + 1}`}
-                    </p>
+                    <p className="font-medium truncate">{wp.name ?? `Waypoint ${i + 1}`}</p>
                     {wp.lat !== undefined && wp.lon !== undefined && (
                       <p className="text-xs text-muted-foreground font-mono">
                         {wp.lat.toFixed(4)}, {wp.lon.toFixed(4)}
@@ -215,24 +194,18 @@ export default async function SharedPassagePage({
               <Wind className="h-4 w-4 text-primary" />
               Weather notes
             </h2>
-            <p className="text-sm text-muted-foreground whitespace-pre-line">
-              {weather_summary}
-            </p>
+            <p className="text-sm text-muted-foreground whitespace-pre-line">{weather_summary}</p>
           </section>
         )}
 
         <p className="text-sm text-center text-muted-foreground">
-          {shared_by
-            ? `Shared with you by ${shared_by}.`
-            : "Shared with you via Helmwise."}{" "}
-          This is a read-only snapshot from{" "}
-          {formatDateTime(payload.generated_at)}.
+          {shared_by ? `Shared with you by ${shared_by}.` : 'Shared with you via Helmwise.'} This is
+          a read-only snapshot from {formatDateTime(payload.generated_at)}.
         </p>
 
         <section className="rounded-lg bg-muted/40 border border-border p-6 text-center">
           <p className="text-sm text-muted-foreground mb-3">
-            Plan your own passages with AI-powered weather, tides, and safety
-            analysis.
+            Plan your own passages with AI-powered weather, tides, and safety analysis.
           </p>
           <Link
             href="/signup"

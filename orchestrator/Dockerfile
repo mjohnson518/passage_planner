@@ -54,8 +54,18 @@ COPY agents/safety/package*.json ./agents/safety/
 COPY agents/port/package*.json ./agents/port/
 COPY frontend/package*.json ./frontend/
 
-# Install production dependencies only. --ignore-scripts skips husky prepare.
-RUN npm ci --omit=dev --ignore-scripts
+# Install production dependencies for backend workspaces only (excludes frontend/Next.js/SWC
+# so the Cloudflare Container image stays slim and pushes cleanly without registry timeouts).
+RUN npm ci --omit=dev --ignore-scripts \
+    --workspace=@passage-planner/shared \
+    --workspace=@passage-planner/orchestrator \
+    --workspace=@passage-planner/base-agent \
+    --workspace=@passage-planner/weather-agent \
+    --workspace=@passage-planner/tidal-agent \
+    --workspace=@passage-planner/route-agent \
+    --workspace=@passage-planner/safety-agent \
+    --workspace=@passage-planner/port-agent \
+    && npm cache clean --force
 
 # Copy compiled output and verified nav-grid artifact from builder stage
 COPY --from=builder --chown=helmwise:nodejs /app/shared/dist ./shared/dist
