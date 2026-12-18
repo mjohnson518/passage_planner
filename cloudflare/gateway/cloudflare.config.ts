@@ -47,6 +47,7 @@ export default defineConfig({
     entrypoint,
     compatibilityDate: '2026-12-17',
     compatibilityFlags: ['nodejs_compat'],
+    domains: ['helmwise.co', 'www.helmwise.co'],
     observability: {
       enabled: true,
       traces: {
